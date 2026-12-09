@@ -39,6 +39,7 @@
 // load path here (its own folder under modules/analytics/, no longer a
 // sibling file) has to match that same repo-root-relative convention.
 system "l modules/analytics/candle/candle.q";
+system "l modules/backtest/indicators.q";
 
 .oq.info.backtest.loaded:0b;
 
@@ -203,7 +204,14 @@ system "l modules/analytics/candle/candle.q";
   n:lookback-1;  / bars before the window is full compare against bar 0
   refClose:(n#first close),(neg n)_close;
   roc:(close-refClose)%refClose;
-  `direction`confidence!((signum roc);1f&abs roc)
+  / signum returns an int (6h) column on this build, not float - joining
+  / that against .bt.execution.immediate's float 0-pad (any lag>=1,
+  / including run.q's own default) silently produces a general/mixed-type
+  / list, whose bar-0 null (from a later deltas call) poisons .bt.run's
+  / cumulative equity scan forever after. 1f* forces it to float here, at
+  / the source, rather than relying on every caller to know this build's
+  / signum quirk.
+  `direction`confidence!((1f*signum roc);1f&abs roc)
  };
 
 //@func  | .bt.alphas.candlePattern
@@ -372,5 +380,32 @@ system "l modules/analytics/candle/candle.q";
   lagged:(lag#0f),(neg lag)_targetPos;
   (cfg`phaseIn) mavg lagged
  };
+
+// Three independently-built extension files, loaded only now that every
+// one of this file's own alpha/portfolio/risk/execution functions above
+// already exists - alphas_indicators.q's registry references
+// .bt.alphas.smaCrossover/meanReversion/momentum/candlePattern by name, so
+// loading it any earlier (e.g. right after indicators.q, before those are
+// defined) would throw undefined-variable errors. Each extends the SAME
+// namespace, .bt.alphas./.bt.portfolio./.bt.risk., with new entries only -
+// none of them redefine anything above:
+//   alphas_indicators.q - entry criteria for RSI/MACD/Bollinger/Stochastic/
+//     ADX/CCI/Williams %R/Donchian, plus .bt.alphas.registry (every alpha,
+//     old and new, as a uniform 1-arg {[bars]} function with defaults
+//     curried in - see modules/backtest/sweep_indicators.q).
+//   risk_tpsl.q - ATR-based and fixed-% bracket stop-loss/take-profit
+//     (.bt.risk.bracketTPSL/.bt.risk.fixedTPSL) plus trade-level R-multiple
+//     stats (.bt.tradeStats - NOT .bt.stats.trades: .bt.stats above is
+//     already a plain function, and kdb+ can't define a dotted child name
+//     under an existing non-namespace value).
+//   portfolio_vol.q - volatility-based position sizing
+//     (.bt.portfolio.volTarget/.atrRiskSized/.confVolWeighted).
+// The risk/portfolio files were built in parallel against one shared cfg
+// key vocabulary (atrN, stopMult, rrRatio, riskPerTrade, targetVol, volN,
+// maxAbsPos, barsPerYear) specifically so the SAME cfg dict can drive both
+// the stop distance and the position sizing consistently in one pipeline.
+system "l modules/backtest/alphas_indicators.q";
+system "l modules/backtest/risk_tpsl.q";
+system "l modules/backtest/portfolio_vol.q";
 
 .oq.info.backtest.loaded:1b;

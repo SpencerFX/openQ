@@ -17,9 +17,9 @@
     "save.q"
   ],
   "params": {
-    "tpaddr": ":localhost:5080",
+    "tpaddr": ":localhost:5079",
     "hdbroot": "C:/data/db1/rates",
-    "port1": 5081,
+    "port1": 5112,
     "port2": 5136,
     "instance": 1
   }

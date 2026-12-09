@@ -14,7 +14,8 @@
   "libraries": [
     "hdb.q",
     "utils/gateway.q",
-    "query.q"
+    "query.q",
+    "../modules/ingest/calendar/q/query.q"
   ],
   "params": {
     "hdbroot": "C:/data/calendar"

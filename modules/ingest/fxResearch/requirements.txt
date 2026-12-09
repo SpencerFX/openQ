@@ -1,0 +1,7 @@
+# fxResearch: scrape public bank-FX-research note listings (MUFG, ING),
+# score sentiment, load into kdb+. No pandas/numpy needed - staging is
+# stdlib-only, same convention as modules/ingest/calendar/.
+requests
+beautifulsoup4
+lxml
+pdfplumber   # scrape_mizuho.py's monthly PDF series only - no other source needs it

@@ -1,0 +1,22 @@
+{
+  "procType": "hdb",
+  "name": "fxResearch_hdb",
+  "port": 5151,
+  "schema": "../schemas/schema_fxResearch.q",
+  "utilities": [
+    "utils/timer.q",
+    "utils/handlers.q",
+    "utils/conn.q",
+    "utils/ipc.q",
+    "utils/servers.q",
+    "utils/perm.q"
+  ],
+  "libraries": [
+    "hdb.q",
+    "utils/gateway.q",
+    "query.q"
+  ],
+  "params": {
+    "hdbroot": "C:/data/fxResearch"
+  }
+}

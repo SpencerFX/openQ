@@ -73,4 +73,25 @@
  .oq.query.root ``table`sCols`sTime`eTime`symb`whereC`byC`isHDB!(::;table;sCols;sTime;eTime;symb;whereC;0b;isHDB)
  };
 
+//@func   | .oq.query.symRoster
+//@param  | tblArg | 11 | enlisted table name - see .oq.gw.symRoster for why
+//@return | 98 | sym, exchange - one row per symbol present in the newest date that actually has rows
+//@desc
+//Aggregated counterpart to .oq.query.query (which is a plain filtered
+//select, no by-clause) for the one gw-routed query that genuinely needs a
+//group-by: the symbol-picker roster behind .oq.gw.symRoster. On an HDB,
+//"newest date" is found the same gap-safe way .oq.query.query's callers
+//used to do it client-side (exec max date from select date from t, not
+//.Q.pv/max date, which can be an empty .Q.chk stub) before this existed. A
+//plain in-memory RDB table has no `date` column at all (see .oq.query.root's
+//sCols comment) - it IS today, so it's used whole with no date filter.
+//(Param named tblArg, not the more obvious `tables` - that's a q builtin,
+//see q_kdb_gotchas - using it as a local silently misbehaves, not 'assign.)
+//@desc
+.oq.query.symRoster:{[tblArg]
+ t:value first tblArg;
+ tt:$[`date in cols t; select from t where date=(exec max date from select date from t); t];
+ 0!`sym xasc select exchange:last exchange by sym from tt
+ };
+
 .oq.info.query.loaded:1b;

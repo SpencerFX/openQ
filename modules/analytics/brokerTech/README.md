@@ -10,10 +10,21 @@ risk-threshold alerting.
 
 Same shape as `modules/backtest/` and `modules/analytics/candle/`: no
 tp/rdb/cep pipeline, no `-procType` role for the analytics themselves -
-`run.q` loads the archive **read-only** and prints a report. The one
-config file, `cfg_proc/modules/brokerTech/hdb.json`, is optional: it
-fronts the same archive with the generic `hdb` role (port 5077) so it
-can also be queried over a gateway.
+`run.q` loads the archive **read-only** and prints a report.
+
+DECOMMISSIONED as a standing gateway-fronted HDB: `cfg_proc/modules/
+brokerTech/hdb.json` (port 5077, fronting `C:/data/retail` with the
+generic `hdb` role) has been removed - retail_hdb (`cfg_proc/modules/
+retail/hdb.json`, port 5126, `C:/data/retail_new`) is a strict superset of this
+same data (the original mql5 scrape, unioned with myfxbook's) via
+`brokerTechSourceR.q`'s adapter, which runs this file's own analytics
+UNCHANGED, and is what `/api/brokertech*` actually serves today. This
+file (`brokerTech.q`) and `api.q` are both still loaded as libraries on
+retail_hdb - only the standalone brokerTech_hdb process is gone.
+`run.q` still works as a standalone batch tool directly against
+`C:/data/retail` if anyone wants the original mql-only, pre-USD-
+conversion view for comparison - see this file's own "Notes/
+limitations" section below for what's different about that view.
 
 ## Data
 
@@ -143,9 +154,14 @@ primary accuracy figure.
 - Drawdowns worse than `-100%` are real - an MT account whose equity
   went negative against a positive peak. That's a blowup the desk wants
   surfaced, not a calc error.
-- `.brk.notional` and every `$`-labelled figure are in the dataset's own
-  account currency, uncorrected - there is no FX feed here to convert
-  across currencies.
+- `$`-labelled figures on the retail_hdb HDB are USD: brokerTechSourceR.q converts
+  myfxbook profit/commission/swap from each account's own currency (cent accounts
+  /100, then monthly `<ccy>_usd` from brokerTechFx.q - regenerate with
+  gen_fx_rates.q) and rescales cent-lot volume; mql5 accounts have no currency
+  field and are assumed USD. myfxbook rows whose `volume` holds a price (or is
+  >=1000 lots) get the volume imputed from that account's clean trades - profit
+  is never touched by that step. The legacy brokerTech_hdb (C:/data/retail's
+  original mql-only shape) still reports raw account-currency figures.
 - Routing is one provider at a time against static window economics;
   it's a first-come rule, not a jointly-optimised allocation.
 - The per-broker cut (`.brk.broker.*`) only names a broker for the

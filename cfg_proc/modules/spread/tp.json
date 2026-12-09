@@ -16,6 +16,7 @@
   ],
   "params": {
     "tplogdir": "../examples/data/spread/tplogs",
-    "bmode": 0
+    "bmode": 0,
+    "dailyRotate": 1
   }
 }

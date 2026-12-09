@@ -84,6 +84,42 @@ raw:$[hasTs;
   ![raw; (); 0b; `date`timestamp!((`date$;tcol);(::;tcol))];
   ![raw; (); 0b; (enlist `date)!enlist (`date$;`date)]];
 
+// ---- optional symbol-count guard (-minRatio, e.g. 0.9) ----------------
+// Off unless passed (bulk/backfill loads unchanged). For scheduled top-ups
+// (py/d1_topup.py, 2026-12-01): a date is skipped - its partition kept as
+// it is - if, for any -partkey value staged, the staged symbol count is
+// below minRatio x the reference: that value's current count in the
+// partition, or for a date with none yet, its count in the latest earlier
+// partition that has it (looked up before anything is written). Guards a
+// rate-limited partial fetch from replacing a full day with a short one.
+if[`minRatio in key args;
+  mr:"F"$first args`minRatio;
+  if[(null mr) or not mr within 0 1; -2 "-minRatio must be between 0 and 1"; exit 1];
+  S0:@[get;.Q.dd[root;`sym];`symbol$()];
+  dec:{[S0;v] $[(type v) within 20 76h; S0 `long$v; v]}[S0];
+  // distinct syms per partkey value in one partition (empty dict if none)
+  onDisk2:{[root;tbl;partkey;dec;d] p:.Q.dd[root;(`$string d;tbl)];
+    if[()~key p; :(`symbol$())!`long$()];
+    s:dec @[get;.Q.dd[p;`sym];`symbol$()]; k:dec @[get;.Q.dd[p;partkey];`symbol$()];
+    if[0=count s; :(`symbol$())!`long$()];
+    exec count distinct s by k from ([] s; k)}[root;tbl;partkey;dec];
+  ds:asc distinct raw`date;
+  allD:desc d where (d:"D"$string key root)<first ds;
+  base:(`symbol$())!`long$(); i:0;
+  vals:distinct raw partkey;
+  while[(i<count allD) and (i<40) and not all vals in key base;
+    o:onDisk2 allD i; base:o,base; i+:1];   / earlier-found (newer) counts win
+  skipD:ds where {[raw;partkey;mr;base;onDisk2;d]
+    st:exec count distinct sym by k from ([] sym:raw[`sym] w; k:raw[partkey] w:where raw[`date]=d);
+    od:onDisk2 d;
+    ref:{[od;base;v] $[0<od v; od v; base v]}[od;base] each key st;
+    bad:(value st)<mr*ref;
+    if[any bad; -1 "  SKIP ",(string d),": staged ",(-3!st)," vs reference ",(-3!(key st)!ref)," (minRatio ",(string mr),") - partition kept"];
+    any bad}[raw;partkey;mr;base;onDisk2] each ds;
+  raw:select from raw where not date in skipD;
+  if[0=count raw; -2 "every date failed the symbol-count guard - nothing loaded"; exit 2];
+ ];
+
 // ---- writedown ------------------------------------------------------
 colOrder:onDisk;
 sortKey:$[hasTs; `sym,tcol; enlist `sym];

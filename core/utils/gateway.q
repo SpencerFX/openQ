@@ -120,13 +120,27 @@
 //@return | 99 | `serverType`join`query dict
 //@desc
 //Normalizes the (serverType;join;query) triple for the queue.
-//A single-server query is wrapped so that server applies join itself (identity, since there's nothing to join)
 //@desc
 .util.gw.prepareQuery:{[serverType;join;query]
- if[1~count serverType:distinct serverType,();
-    query:(eval;(join;(enlist;(`.q.value;enlist query))));
-    join:first];
- `serverType`join`query!(serverType;join;query)
+ // Used to special-case a single server type by rewriting query into a
+ // (eval;(join;(enlist;(`.q.value;enlist query)))) form and swapping join
+ // for the bare builtin `first` - "the server applies join itself, since
+ // there's nothing to join". That path had TWO real bugs, never hit before
+ // now since nothing previously issued a genuinely single-backend-only
+ // .oq.gw.query/.util.gw.asyncExec call to exercise it: (1) storing the raw
+ // BUILTIN function `first` (as opposed to a lambda or a symbol) into
+ // .util.gw.queue's general `join column threw a content-free 'type straight
+ // out of `upsert`; (2) even fixed to store the symbol `` `first`` instead,
+ // .perm.readOnlyTrp's reval-based functional-form handling couldn't
+ // resolve it as a callable there either - the default .util.gw.join symbol
+ // hits the exact same "resolve a bare function-name symbol" mechanism and
+ // is proven working (real rdb+hdb joins succeed today), so whatever the
+ // precise difference was, it's not worth chasing: .util.gw.join ALREADY
+ // reduces to `first results` for a single-element results list (see its
+ // own definition below), so this whole rewrite was solving an already-
+ // solved problem. Simplest fix: don't special-case single-server at all -
+ // every query, one backend or many, takes the same (already-correct) path.
+ `serverType`join`query!(distinct serverType,();join;query)
  };
 
 //@func   | .util.gw.addQueryTimeout
@@ -386,6 +400,129 @@
     .util.gw.addServerToQuery[torun`queryID;torun`available;handles];
     .util.gw.sendQuery[torun`queryID;torun`query;handles];
    ];
+ };
+
+//@func   | .util.gw.monSnap
+//@param  | nRecent | -6h | how many most-recent queries to include
+//@param  | nSlow   | -6h | how many slowest completed queries to include
+//@param  | winMin  | -6h | latency-percentile window, minutes
+//@param  | histMin | -6h | backlog/series history depth, minutes
+//@return | 99 | Snapshot dict - queue depth, latency percentiles, per-backend
+//              utilisation, recent/slowest/series/backlog/errByClass/byClient/
+//              fanoutSplit - everything System > Query Mon renders
+//@desc
+//Pure computation behind .util.gw.mon - reads only this process's own
+//.util.gw.queue/.servers, no IPC, no backend fan-out. Ported verbatim from
+//openDash's queryMon.js SNAP() template, which used to build this same body
+//as a raw q-string and send it over a plain sync IPC call, bypassing
+//.util.gw entirely (see .util.gw.mon's own header for why that changed).
+//@desc
+.util.gw.monSnap:{[nRecent;nSlow;winMin;histMin]
+ if[not `queue in key `.util.gw; :`hasGw`err!(0b;"no .util.gw.queue on this process")];
+ now:.z.p;
+ span:{`timespan$1000000000*60*x};
+ hasET:`errType in cols .util.gw.queue;
+ qq:0!.util.gw.queue;
+ qq:update qtable:{$[1<count x; $[-11h=type x 1; x 1; `?]; `?]} each query from qq;
+ done:select from qq where not null returned;
+ win:select from done where returned > now - span winMin;
+ wsrc:$[count win; win; (neg 200) sublist done];
+ tk:asc `float$(exec took from wsrc)%1000000;
+ wt:asc `float$(exec (submitted-time) from wsrc where not null submitted)%1000000;
+ prc:{[v;p] $[count v; v[(count[v]-1) & floor p*count v]; 0n]};
+ recent:select queryID, sinceSec:`float$(now-time)%1000000000, serverType,
+     qtable, tookMs:`float$took%1000000, error, discard, pending:null returned
+   from nRecent sublist `time xdesc qq;
+ slowest:select queryID, sinceSec:`float$(now-time)%1000000000, serverType,
+     qtable, tookMs:`float$took%1000000, error, discard, pending:0b
+   from nSlow sublist `took xdesc done;
+ byType:0!select n:count i, avgMs:`float$avg took%1000000, maxMs:`float$max took%1000000,
+     errs:sum error by serverType from done;
+ servers:0!select handle, serverType, inuse, active, querycount,
+     lastAgoSec:`float$(now-lastquery)%1000000000, usageMs:`float$usage%1000000
+   from .util.gw.servers;
+ srvSummary:0!select regd:count i, active:`long$sum active, inuse:`long$sum inuse
+   by serverType from .util.gw.servers;
+ series:0!select n:count i, avgMs:`float$avg took%1000000, errs:sum error
+     by minute:(`long$0D00:01) xbar returned from done where returned > now - span histMin;
+ edges:((`long$0D00:01) xbar now - span histMin) + span each 1+til histMin;
+ qcand:select time, returned from qq where (null returned) | returned > now - span histMin;
+ backlog:([] minute:edges;
+   depth:`long${[q;m] count select from q where time<=m,(null returned)|returned>m}[qcand] each edges);
+ errRows:select from done where error;
+ errRows:$[hasET; errRows;
+   update errType:?[(not timeout=0Wn) & (returned-time) >= timeout; `timeout; `execution] from errRows];
+ errByClass:0!select cnt:count i by errType from errRows;
+ byClient:10 sublist `n xdesc 0!select n:count i, inflight:`long$sum null returned,
+     errs:`long$sum error, avgMs:`float$avg took%1000000,
+     lastAgoSec:`float$(now-max time)%1000000000 by clientH from qq;
+ fanoutSplit:0!select n:count i, avgMs:`float$avg took%1000000, maxMs:`float$max took%1000000,
+     errs:`long$sum error by fanout:1<count each serverType from done;
+ // errCnt comes from `win` (errors in the last winMin minutes), not `done`
+ // (every error since this process started, since .util.gw.queue is never
+ // trimmed) - errRateWindow (openDash's Query Mon "Error rate" tile) divides
+ // this by winCnt, and winCnt is itself a `win` count, so both halves of
+ // that ratio need the same window or the tile isn't a rate at all. Found
+ // 2026-11-16 on fx_yfinance_gw: errCnt/winCnt read ~42% (64 lifetime hdb
+ // errors over 151 recent completions) while every one of the last 30
+ // one-minute `series` buckets showed errs:0 - the Throughput chart (which
+ // IS correctly windowed) had nothing to show for it.
+ (`hasGw`totalQueries`queued`waitingCnt`dispatchedCnt`doneCnt`errCnt`discardCnt`winCnt`winMin`histMin,
+  `p50Ms`p95Ms`p99Ms`maxMs`avgMs`samplesMs,
+  `waitP50Ms`waitP95Ms`waitP99Ms`waitMaxMs`waitAvgMs`waitSamplesMs,
+  `byType`servers`srvSummary`recent`slowest`series`backlog`errByClass`byClient`fanoutSplit`asOf`hasErrType) ! (
+   1b;
+   .util.gw.ID;
+   count select from qq where null returned, not discard;
+   count select from qq where null submitted, null returned, not discard;
+   count .util.gw.results;
+   count done;
+   `long$sum win`error;
+   `long$sum qq`discard;
+   count win;
+   winMin; histMin;
+   prc[tk;0.5]; prc[tk;0.95]; prc[tk;0.99];
+   $[count tk; last tk; 0n]; $[count tk; avg tk; 0n];
+   tk;
+   prc[wt;0.5]; prc[wt;0.95]; prc[wt;0.99];
+   $[count wt; last wt; 0n]; $[count wt; avg wt; 0n];
+   wt;
+   byType; servers; srvSummary; recent; slowest; series; backlog; errByClass; byClient; fanoutSplit;
+   now; hasET)
+ };
+
+//@func   | .util.gw.mon
+//@param  | nRecent | -6h | how many most-recent queries to include
+//@param  | nSlow   | -6h | how many slowest completed queries to include
+//@param  | winMin  | -6h | latency-percentile window, minutes
+//@param  | histMin | -6h | backlog/series history depth, minutes
+//@return | 99 | .util.gw.monSnap's snapshot dict
+//@desc
+//Client entry point (called as an async message, same wire protocol as
+//.oq.gw.* - matching queryID reply, see openDash's qGateway.js _runCall):
+//System > Query Mon's own poll of THIS process. Unlike every .oq.gw.* entry
+//point, there's no backend to fan out to - the data being read
+//(.util.gw.queue/.servers) IS this process's own local gateway state - so
+//this can't go through .util.gw.asyncExec, which requires a registered,
+//active backend of the requested serverType. Defined here rather than
+//gw.q's .oq.gw.* namespace since every queryMon-watched process loads
+//utils/gateway.q, not just `gw`-role ones (see openDash's config.js
+//queryMonTargets comment) - a domain-routing-only function in gw.q wouldn't
+//exist on a plain module HDB target.
+//
+//Still logs itself into .util.gw.queue (tagged serverType `self, computed
+//from monSnap BEFORE the insert so a call never counts itself) and replies
+//via the same .util.gw.sendReply a real fanned-out query uses, so Query
+//Mon's own polling traffic is finally visible in its own numbers -
+//previously this ran as a raw sync IPC eval of a client-built q-string,
+//invisible to .util.gw entirely.
+//@desc
+.util.gw.mon:{[nRecent;nSlow;winMin;histMin]
+ t0:.z.p;
+ er:.perm.readOnlyTrp (`.util.gw.monSnap;nRecent;nSlow;winMin;histMin);
+ qid:.util.gw.genID[];
+ `.util.gw.queue upsert (qid;t0;.z.w;(`.util.gw.monSnap;nRecent;nSlow;winMin;histMin);enlist`self;`.util.gw.join;();0Wn;t0;.z.p;.z.p-t0;er 0;$[er 0;`backend;`];0b);
+ .util.gw.sendReply[qid;`error`data`stack!er];
  };
 
 //@func   | .util.gw.ZPC

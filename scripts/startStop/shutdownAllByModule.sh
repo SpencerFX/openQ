@@ -17,6 +17,7 @@ fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 LOGS="$ROOT/scripts/logs"
+source "$ROOT/scripts/startStop/lib/winproc.sh"
 # see startupAllByModule.sh's own comment on MODID - a nested module name
 # (e.g. yfinance/eq_m1_yfinance) still finds the plain eq_m1_yfinance-named
 # PID file startup actually wrote.
@@ -33,20 +34,15 @@ stopped=0
 missing=0
 while read -r role pid; do
   [ -z "${pid:-}" ] && continue
-  if kill -0 "$pid" 2>/dev/null; then
-    kill "$pid" 2>/dev/null
-    sleep 1
-    if kill -0 "$pid" 2>/dev/null; then
-      taskkill //F //PID "$pid" > /dev/null 2>&1
-    fi
-    if kill -0 "$pid" 2>/dev/null; then
-      echo "FAILED to stop $role (pid $pid)"
-    else
+  if win_q_alive "$pid"; then
+    if win_q_stop "$pid"; then
       echo "stopped $role (pid $pid)"
       stopped=$((stopped+1))
+    else
+      echo "FAILED to stop $role (pid $pid)"
     fi
   else
-    echo "$role (pid $pid) already not running"
+    echo "$role (pid $pid) already not running (or that pid is no longer a q.exe)"
     missing=$((missing+1))
   fi
 done < "$PIDFILE"

@@ -20,6 +20,8 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 CORE="$ROOT/core"
 LOGS="$ROOT/scripts/logs"
+source "$ROOT/scripts/startStop/lib/hiddenSpawn.sh"
+source "$ROOT/scripts/startStop/lib/winproc.sh"
 DATA="${DATA_DIR:-$ROOT/examples/data}"
 Q="${Q_BIN:-q}"
 
@@ -45,7 +47,7 @@ if ! command -v "$Q" > /dev/null 2>&1; then
   exit 1
 fi
 
-if [ -f "$PIDFILE" ] && kill -0 $(cut -d' ' -f2 "$PIDFILE" | head -1) 2>/dev/null; then
+if pidfile_any_alive "$PIDFILE"; then
   echo "openQ already appears to be running (see $PIDFILE)." >&2
   echo "Stop it first with ./scripts/startStop/shutdown.sh before starting again." >&2
   exit 1
@@ -57,8 +59,9 @@ mkdir -p "$LOGS" "$DATA/tplogs" "$DATA/hdb" "$DATA/idb_staging"
 start_proc() {
   local role="$1" name="$2" port="$3"; shift 3
   echo "=== starting $role ($name) on port $port ==="
-  (cd "$CORE" && exec "$Q" init.q -procType "$role" -name "$name" -port "$port" "$@" > "$LOGS/$role.log" 2>&1) &
-  echo "$role $!" >> "$PIDFILE"
+  local pid
+  pid=$(hidden_spawn "$CORE" "$LOGS/$role.log" truncate "$Q" init.q -procType "$role" -name "$name" -port "$port" "$@")
+  echo "$role $pid" >> "$PIDFILE"
   sleep 1
 }
 
@@ -70,9 +73,10 @@ start_proc() {
 start_proc_rdb() {
   local label="$1" instance="$2"; shift 2
   echo "=== starting $label (rdb, instance $instance) ==="
-  (cd "$CORE" && exec "$Q" init.q -procType rdb -name rdb0 \
-     -port1 "$RDB_PORT" -port2 "$RDB2_PORT" -instance "$instance" "$@" > "$LOGS/$label.log" 2>&1) &
-  echo "$label $!" >> "$PIDFILE"
+  local pid
+  pid=$(hidden_spawn "$CORE" "$LOGS/$label.log" truncate "$Q" init.q -procType rdb -name rdb0 \
+     -port1 "$RDB_PORT" -port2 "$RDB2_PORT" -instance "$instance" "$@")
+  echo "$label $pid" >> "$PIDFILE"
   sleep 1
 }
 

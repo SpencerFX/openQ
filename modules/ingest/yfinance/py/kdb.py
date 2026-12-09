@@ -8,6 +8,8 @@ kdb.py - the kdb+-facing half of the yfinance ingest lib.
   CsvSink / TpSink             feed.py's two live outputs: a daily CSV in
                                loader-ingestable shape, or an openQ
                                tickerplant `upd
+  load_recent_bars / split_seen   the bars a pipeline already holds, so a
+                               restarted feed.py doesn't send them again
 
 The staging CSV is always
     <ts_col>,sym,open,high,low,close,volume,exchange
@@ -22,6 +24,7 @@ Deps: pandas ; +qpython, numpy for TpSink ; run_loader needs q + a licence.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -131,7 +134,17 @@ class CsvSink:
 class TpSink:
     """Publish completed bars to an openQ tickerplant via qpython:
     q.sendAsync("upd", <table>, <column-oriented data>) in schema order
-    minus the leading `timestamp (core/tp.q's .u.updB prepends it)."""
+    minus the leading `timestamp (core/tp.q's .u.updB prepends it).
+
+    Survives a tickerplant restart (2026-12-03): before each send it checks
+    whether the tp has closed the socket, and on a send error it
+    reconnects (RECONNECT_RETRIES x RECONNECT_DELAY s, ~10 min) and resends
+    the same batch. Before this, a tp restart killed every feeder on that
+    tp at its next send (19-20 Nov outage). If the tp stays down past the
+    window the error is raised and the feeder exits as it used to."""
+
+    RECONNECT_RETRIES = 120
+    RECONNECT_DELAY = 5
 
     def __init__(self, host: str, port: int, exchange: str, table: str):
         import numpy
@@ -144,6 +157,8 @@ class TpSink:
         self._qconnection = qconnection
         self.exchange = exchange
         self.table = table
+        self.host = host
+        self.port = port
         self.q = self._connect(host, port)
 
     def _connect(self, host, port, retries=3, delay=5):
@@ -162,6 +177,32 @@ class TpSink:
                 time.sleep(delay)
         raise ConnectionError(f"cannot reach tickerplant {host}:{port}")
 
+    def _peer_closed(self) -> bool:
+        """True if the tp has closed or reset our socket. The tp never sends
+        anything to a publisher, so a readable socket means EOF/reset; this
+        catches a restarted tp before we write a batch into a dead socket
+        (Windows can accept the first write after the peer has gone)."""
+        import select
+        import socket
+        s = getattr(self.q, "_connection", None)
+        if s is None:
+            return True
+        try:
+            readable, _, _ = select.select([s], [], [], 0)
+            if not readable:
+                return False
+            return s.recv(1, socket.MSG_PEEK) == b""
+        except (OSError, ValueError):
+            return True
+
+    def _reconnect(self) -> None:
+        try:
+            self.q.close()
+        except Exception:  # noqa: BLE001
+            pass
+        self.q = self._connect(self.host, self.port,
+                               retries=self.RECONNECT_RETRIES, delay=self.RECONNECT_DELAY)
+
     def write(self, rows: pd.DataFrame) -> None:
         np = self._np
         from qpython.qcollection import qlist
@@ -175,13 +216,120 @@ class TpSink:
             [float(x) for x in rows["low"]], [float(x) for x in rows["close"]],
             [int(x) for x in rows["volume"]], exch,
         ]
-        self.q.sendAsync("upd", np.string_(self.table), data)
+        import logging
+        log = logging.getLogger("feed")
+        table = np.string_(self.table)
+        if self._peer_closed():
+            log.warning("tickerplant %s:%d closed the connection - reconnecting before sending %d row(s)",
+                        self.host, self.port, len(rows))
+            self._reconnect()
+        try:
+            self.q.sendAsync("upd", table, data)
+        except OSError as e:  # ConnectionResetError/BrokenPipeError/ConnectionAbortedError, socket timeout
+            log.warning("send to tickerplant %s:%d failed (%s) - reconnecting and resending %d row(s)",
+                        self.host, self.port, e, len(rows))
+            self._reconnect()
+            self.q.sendAsync("upd", table, data)
 
     def close(self):
         try:
             self.q.close()
         except Exception:  # noqa: BLE001
             pass
+
+
+# --------------------------------------------------------------------------- #
+# bars already held (feed.py's overlap check)                                #
+# --------------------------------------------------------------------------- #
+CFG_DIR = MODULE_DIR.parents[2] / "cfg_proc" / "modules" / "yfinance"
+_KDB_EPOCH_NS = 946_684_800_000_000_000     # 2000.01.01 in Unix ns
+
+# x: [sym,barTime] -> (syms; bars per sym; every barTime as a long)
+_Q_PACK = '{d:exec barTime by sym from x; (key d;count each value d;"j"$raze value d)}'
+
+
+def _pipeline_ports(table: str, tp_port: int, cfg_dir: Path) -> list[tuple[str, int]]:
+    """[(role, port)] holding `table`, from cfg_proc/modules/yfinance/<table>/,
+    in the order bars move through it (rdb -> idb -> hdb): reading in that
+    order, a bar moved on mid-read is still found at its next stop. Raises if
+    tp_port isn't that module's own tickerplant (e.g. a test one)."""
+    def cfg(role):
+        return json.loads((cfg_dir / table / f"{role}.json").read_text(encoding="utf-8"))
+    if cfg("tp")["port"] != tp_port:
+        raise ValueError(f"tickerplant port {tp_port} is not {table}'s own ({cfg('tp')['port']})")
+    rdb = cfg("rdb")["params"]
+    return [("rdb", rdb["port1"]), ("rdb", rdb["port2"]),
+            ("idb", cfg("idb")["port"]), ("hdb", cfg("hdb")["port"])]
+
+
+def _recent_query(role: str, table: str, exchange: str, since: pd.Timestamp) -> str:
+    ts = since.strftime("%Y.%m.%dD%H:%M:%S")
+    cond = f"exchange=`$\"{exchange}\",barTime>={ts}"
+    if role == "hdb":       # a bar's partition is never earlier than its UTC date
+        cond = f"date>={since:%Y.%m.%d}," + cond
+    if role == "idb":       # staged segments, one at a time
+        sel = (f"{{[s] select sym,barTime from .oq.save.readCheckpointed[`{table};s;.oq.idb.root] where {cond}}}")
+        segs = '{"I"$string x where x like "[0-9]*"} (),@[key;.oq.idb.root;0#`]'
+        return f"{_Q_PACK} (0#select sym,barTime from {table}),raze {sel} each {segs}"
+    return f"{_Q_PACK} select sym,barTime from {table} where {cond}"
+
+
+def load_recent_bars(table: str, exchange: str, host: str, tp_port: int,
+                     since: pd.Timestamp, log, cfg_dir: Path = CFG_DIR) -> dict:
+    """{sym: int64 array of barTimes (Unix ns)} for every `exchange` bar since
+    `since` (naive UTC) in the rdbs, idb staging and HDB. Read-only. Never
+    raises: a source that can't be read is logged and left out, so the worst
+    case is that its bars are sent again - the EOD drops them."""
+    import numpy as np
+    if not hasattr(np, "bool"):
+        np.bool = np.bool_
+    if not hasattr(np, "string_"):
+        np.string_ = np.bytes_
+    from qpython import qconnection
+    try:
+        sources = _pipeline_ports(table, tp_port, Path(cfg_dir))
+    except Exception as e:  # noqa: BLE001
+        log.warning("overlap check off - can't find %s's processes: %s", table, e)
+        return {}
+    seen: dict = {}
+    for role, port in sources:
+        q = None
+        try:
+            q = qconnection.QConnection(host=host, port=port, timeout=60)
+            q.open()
+            syms, counts, times = q.sendSync(_recent_query(role, table, exchange, since))
+            times = np.asarray(times, dtype="int64") + _KDB_EPOCH_NS
+            ends = np.cumsum(np.asarray(counts, dtype="int64"))
+            for sym, part in zip(syms, np.split(times, ends[:-1]) if len(ends) else []):
+                sym = sym.decode() if isinstance(sym, bytes) else str(sym)
+                seen.setdefault(sym, []).append(part)
+            log.info("overlap check: %s :%d holds %d %s bar(s) since %s", role, port, len(times), exchange, since)
+        except Exception as e:  # noqa: BLE001
+            log.warning("overlap check: couldn't read %s :%d (%s) - any bars only it holds will be sent again",
+                        role, port, e)
+        finally:
+            try:
+                if q is not None:
+                    q.close()
+            except Exception:  # noqa: BLE001
+                pass
+    return {s: np.concatenate(parts) for s, parts in seen.items()}
+
+
+def split_seen(bars: pd.DataFrame, seen: dict) -> pd.DataFrame:
+    """bars minus the exact (sym, barTime) pairs in `seen`. Exact, not "newer
+    than the latest one held": bars missing from the middle of a session and
+    late closing-auction bars must still go through."""
+    import numpy as np
+    if bars.empty or not seen:
+        return bars
+    t = bars["barTime"].to_numpy().astype("datetime64[ns]").astype("int64")
+    keep = np.ones(len(bars), dtype=bool)
+    for sym, idx in bars.groupby("sym", sort=False).indices.items():
+        held = seen.get(sym)
+        if held is not None:
+            keep[idx] = ~np.isin(t[idx], held)
+    return bars[keep].reset_index(drop=True)
 
 
 def make_sink(kind: str, *, csv_dir: Path, host: str, port: int, exchange: str, table: str):

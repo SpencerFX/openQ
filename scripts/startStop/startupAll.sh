@@ -27,6 +27,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 CORE="$ROOT/core"
 CFG="$ROOT/cfg_proc"
 LOGS="$ROOT/scripts/logs"
+source "$ROOT/scripts/startStop/lib/hiddenSpawn.sh"
+source "$ROOT/scripts/startStop/lib/winproc.sh"
 DATA="$ROOT/examples/data"
 Q="${Q_BIN:-q}"
 PIDFILE="$LOGS/openq-all.pids"
@@ -37,7 +39,7 @@ if ! command -v "$Q" > /dev/null 2>&1; then
   exit 1
 fi
 
-if [ -f "$PIDFILE" ] && kill -0 $(cut -d' ' -f2 "$PIDFILE" | head -1) 2>/dev/null; then
+if pidfile_any_alive "$PIDFILE"; then
   echo "openQ (all pipelines) already appears to be running (see $PIDFILE)." >&2
   echo "Stop it first with ./scripts/startStop/shutdownAll.sh before starting again." >&2
   exit 1
@@ -54,8 +56,9 @@ mkdir -p "$LOGS" \
 start_proc() {
   local label="$1" config="$2"; shift 2
   echo "=== starting $label ($config) ==="
-  (cd "$CORE" && exec "$Q" initFromCfg.q -config "$CFG/$config" "$@" > "$LOGS/all_${label}.log" 2>&1) &
-  echo "$label $!" >> "$PIDFILE"
+  local pid
+  pid=$(hidden_spawn "$CORE" "$LOGS/all_${label}.log" truncate "$Q" initFromCfg.q -config "$CFG/$config" "$@")
+  echo "$label $pid" >> "$PIDFILE"
   sleep 1
 }
 

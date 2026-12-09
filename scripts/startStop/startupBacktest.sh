@@ -13,6 +13,7 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 LOGS="$ROOT/scripts/logs"
+source "$ROOT/scripts/startStop/lib/winproc.sh"
 PIDFILE="$LOGS/openq-backtest.pids"
 Q="${Q_BIN:-q}"
 PORT="${1:-5097}"
@@ -24,7 +25,7 @@ if ! command -v "$Q" > /dev/null 2>&1; then
   exit 1
 fi
 
-if [ -f "$PIDFILE" ] && kill -0 $(cut -d' ' -f2 "$PIDFILE" | head -1) 2>/dev/null; then
+if pidfile_any_alive "$PIDFILE"; then
   echo "backtest service already appears to be running (see $PIDFILE)." >&2
   echo "Stop it first with ./scripts/startStop/shutdownBacktest.sh before starting again." >&2
   exit 1

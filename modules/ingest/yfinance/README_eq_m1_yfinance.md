@@ -192,7 +192,9 @@ Other exchanges are identical, `--exchange nyse` / `nasdaq` / `lse` / `nikkei`
 NASDAQ Trader symbol directory; `lse` needs `--universe-file <csv>` with a
 TIDM column).
 `feed.py` only polls inside that exchange's session; `--no-session` / `--once`
-override.
+override. With `--sink tp`, a restarted feeder skips bars the pipeline already
+holds (rdbs, idb staging, HDB) and sends only what's missing; `--force`
+(`restartFeeder.ps1 -Force`) sends the overlap too.
 
 ## Daily persistence (eq_m1_yfinance, fx_m1_yfinance)
 

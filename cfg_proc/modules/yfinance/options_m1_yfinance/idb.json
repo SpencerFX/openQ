@@ -1,0 +1,25 @@
+{
+  "procType": "idb",
+  "name": "options_m1_yfinance_idb",
+  "port": 5163,
+  "schema": "../schemas/schema_yfinance.q",
+  "utilities": [
+    "utils/timer.q",
+    "utils/handlers.q",
+    "utils/conn.q",
+    "utils/ipc.q",
+    "utils/servers.q",
+    "utils/perm.q"
+  ],
+  "libraries": [
+    "save.q",
+    "idb.q"
+  ],
+  "params": {
+    "rdbaddr": ":localhost:5161",
+    "rdbaddr2": ":localhost:5162",
+    "idbroot": "../examples/data/options_m1_yfinance/idb_staging",
+    "hdbroot": "C:/data/db1/options",
+    "checkpointfreq": "0D00:15:00"
+  }
+}

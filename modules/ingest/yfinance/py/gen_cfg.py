@@ -54,6 +54,10 @@ MODULES = {
         hdbroot="C:/data/db1/eq",
         hkscript="../modules/ingest/yfinance/q/eod_housekeeping.q",
         eodTriggerTime="08:30:00.000",
+        # date-split promote by trading session (core/eodSplit.q
+        # .oq.hk.sessionDateFn): Asia day D + the previous US session -> D,
+        # late closing-auction bars merged into their own day (2026-12-01)
+        eodSplitRule="session",
     ),
     "futures_m1_yfinance": dict(
         roles=["tp", "rdb", "hdb"],
@@ -61,10 +65,23 @@ MODULES = {
         hdbroot="C:/data/db1/futures",  # own root (migrated 2026-09-05) -
     ),                                  # see schema_yfinance.q's header
     "rateIndices_m1_yfinance": dict(
-        roles=["tp", "rdb", "hdb"],
-        tp_port=5080, rdb2_port=5136,
+        # 2026-12-01: brought in line with the live configs, which had been
+        # hand-edited away from what this generated (regenerating would have
+        # put the tp on 5080 = primefinance report_cep and rdb1 on 5081 =
+        # macroStats hdb). Its live ports don't follow derive_ports' layout,
+        # so they are pinned individually; idb + housekeeping (hand-made
+        # until now) are generated too, including the 23:00 UTC EOD and the
+        # daily rollup into rateIndices_d1_yfinance.
+        roles=["tp", "rdb", "hdb", "idb", "housekeeping"],
+        tp_port=5079, rdb2_port=5136,
+        rdb1_port=5112, hdb_port=5083, idb_port=5110, hk_port=5111,
         hdbroot="C:/data/db1/rates",  # own root, shared w/ rateIndices_d1 -
-    ),                                # see schema_yfinance.q's header
+                                      # see schema_yfinance.q's header
+        hkscript="../modules/ingest/yfinance/q/eod_housekeeping.q",
+        eodTriggerTime="23:00:00.000",
+        eodSplitRule="barTime",  # dedup + old replayed bars to their own day
+        d1Table="rateIndices_d1_yfinance", d1HdbAddr=":localhost:5088",
+    ),
     "fx_m1_yfinance": dict(
         # full live pipeline + daily EOD promote, exactly like eq_m1_yfinance
         # (2026-09-06). rdb2_port moved 5138 -> 5120: adding idb/gw/housekeeping
@@ -86,6 +103,11 @@ MODULES = {
         # See eod_housekeeping.q's header.
         eodTriggerTime="00:00:00.000",
         eodDayOffset=-1,
+        eodSplitRule="arrival",  # removes duplicate bars (2026-12-07)
+        # daily bars rolled up from each promoted m1 day (2026-12-07), not
+        # Yahoo daily: Yahoo's fx daily close is about equal to the same
+        # day's open (since 2010), so its closes are unusable
+        d1Table="fx_d1_yfinance", d1HdbAddr=":localhost:5092",
     ),
     "futures_d1_yfinance": dict(
         roles=["hdb"], hdb_port=5089,
@@ -126,6 +148,11 @@ def derive_ports(cfg):
             d["hk_port"] = cfg["rdb2_port"] + 2
         if "gw" in roles:
             d["gw_port"] = cfg["rdb2_port"] + 3
+    # a module whose live ports don't follow the layout above can pin any of
+    # them individually (rateIndices_m1_yfinance, 2026-12-01)
+    for k in ("rdb1_port", "hdb_port", "idb_port", "hk_port", "gw_port"):
+        if k in cfg and k in d:
+            d[k] = cfg[k]
     return d
 
 
@@ -183,14 +210,31 @@ def build_gw(m, cfg, d):
 def build_housekeeping(m, cfg, d):
     params = {
         "hkscript": cfg["hkscript"], "hkfreq": "0D00:01:00",
+        # -tpaddr: the tp to tell to rotate its tplog after a successful
+        # promote (.oq.tp.rotateDaily); added to every housekeeping.json by
+        # hand on 2026-11-19 but never generated until 2026-12-01
+        **({"tpaddr": addr(d["tp_port"])} if "tp_port" in d else {}),
         "idbaddr": addr(d["idb_port"]), "hdbroot": cfg["hdbroot"],
         "eodTriggerTime": cfg["eodTriggerTime"],
     }
+    # -hdbaddr: notify this module's own HDB to reload right after a
+    # successful promote, instead of relying solely on its up-to-60s
+    # self-reload timer. Only modules with an "hdb" role have one to notify.
+    if "hdb" in cfg["roles"]:
+        params["hdbaddr"] = addr(d["hdb_port"])
     # eod_housekeeping.q defaults the promote day to .z.d (offset 0, eq's
     # HKEX/Tokyo case); only emit the key for a module that needs another
     # day, e.g. fx's -1 (promote the UTC day that just closed).
     if cfg.get("eodDayOffset", 0):
         params["eodDayOffset"] = cfg["eodDayOffset"]
+    if cfg.get("eodSplitRule"):
+        params["eodSplitRule"] = cfg["eodSplitRule"]
+    # -d1Table / -d1HdbAddr: daily rollup from each promoted m1 day
+    # (eod_housekeeping.q .oq.hk.rollupD1); registered in core/config.q
+    if cfg.get("d1Table"):
+        params["d1Table"] = cfg["d1Table"]
+        if cfg.get("d1HdbAddr"):
+            params["d1HdbAddr"] = cfg["d1HdbAddr"]
     return {
         "procType": "housekeeping", "name": f"{m}_housekeeping", "port": d["hk_port"],
         "utilities": UTILITIES, "libraries": ["housekeeping.q"],

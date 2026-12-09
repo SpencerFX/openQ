@@ -1,0 +1,9 @@
+{
+  "name": "markout",
+  "version": "1.0.0",
+  "namespace": ".markout",
+  "description": "Post-trade markout and market-impact curves",
+  "files": ["markOutImpact.q"],
+  "deps": [],
+  "exports": ["calc","calcDate","calcAll","notionalWeighted","onTrade","onRate","sweepPending"]
+}

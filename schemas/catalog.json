@@ -330,24 +330,6 @@
       ]
     },
     {
-      "name": "fx_tick_dukasCopy",
-      "schema": "schema_efx.q",
-      "pipeline": "efx (external HDB)",
-      "group": "HDB-eFX",
-      "key": ["timestamp", "sym"],
-      "desc": "Tick-level FX quotes from the 'dukasCopy' vendor feed, which also carries per-side volume and string venue codes.",
-      "columns": [
-        { "name": "timestamp", "kdb": "p", "type": "timestamp", "desc": "Quote time (UTC)." },
-        { "name": "sym", "kdb": "s", "type": "symbol", "desc": "Currency pair." },
-        { "name": "ask", "kdb": "f", "type": "float", "desc": "Ask price." },
-        { "name": "bid", "kdb": "f", "type": "float", "desc": "Bid price." },
-        { "name": "ask_volume", "kdb": "f", "type": "float", "desc": "Volume quoted at the ask." },
-        { "name": "bid_volume", "kdb": "f", "type": "float", "desc": "Volume quoted at the bid." },
-        { "name": "ask_exchange", "kdb": "s", "type": "symbol", "desc": "Venue code for the ask side." },
-        { "name": "bid_exchange", "kdb": "s", "type": "symbol", "desc": "Venue code for the bid side." }
-      ]
-    },
-    {
       "name": "fx_m1_massive",
       "schema": "schema_efx.q",
       "pipeline": "efx (external HDB)",

@@ -1,0 +1,7 @@
+{
+  "name": "fxmath",
+  "version": "1.2.0",
+  "description": "Pip/bps helpers - written in backslash-d style to show namespace handling",
+  "files": ["fxmath.q"],
+  "exports": ["pipSize","toPips","bps"]
+}

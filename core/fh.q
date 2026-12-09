@@ -9,7 +9,7 @@
 // turns same-shaped row dicts into one table and republishes it via `upd,
 // exactly like tests/publish.q does for synthetic data. No vendor-specific
 // connect/parse/auth logic lives here - deployments supply that via
-// -fhscript (see modules/ingest/massive/fh.q for an example), loaded
+// -fhscript (see modules/massive/fh.q for an example), loaded
 // during .init before the CLI/JSON params it registers (e.g. wsurl,
 // apikey) are re-resolved, so a vendor script's own -util.start.add calls
 // take effect just like config.q's do.

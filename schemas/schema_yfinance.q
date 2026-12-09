@@ -127,9 +127,20 @@ futures_m1_yfinance:([] timestamp:`timestamp$(); sym:`symbol$(); barTime:`timest
 rateIndices_m1_yfinance:([] timestamp:`timestamp$(); sym:`symbol$(); barTime:`timestamp$(); open:`float$(); high:`float$(); low:`float$(); close:`float$(); volume:`long$(); exchange:`symbol$());
 fx_m1_yfinance:([] timestamp:`timestamp$(); sym:`symbol$(); barTime:`timestamp$(); open:`float$(); high:`float$(); low:`float$(); close:`float$(); volume:`long$(); exchange:`symbol$());
 
+// options_m1_yfinance: NOT a bar table like the four above - yfinance's
+// options endpoint (Ticker.option_chain(expiry)) has no historical "as of"
+// parameter, only the LIVE chain right now, so there is no `open/high/low/
+// close/barTime to synthesize. Every row is a point-in-time quote for one
+// contract: `sym is the contract itself (e.g. `AAPL261120C00270000, Yahoo's
+// OCC-style symbol), `underlying/`expiry/`strike/`right describe it,
+// `timestamp is when this poll observed it. No d1 sibling - a daily close
+// snapshot has the exact same "no history" problem as any other cadence
+// here, it would just be one poll a day instead of one a minute.
+options_m1_yfinance:([] timestamp:`timestamp$(); sym:`symbol$(); underlying:`symbol$(); expiry:`date$(); strike:`float$(); right:`symbol$(); bid:`float$(); ask:`float$(); lastPrice:`float$(); volume:`long$(); openInterest:`long$(); impliedVol:`float$(); exchange:`symbol$());
+
 //@func   | .oq.schema.priv.all
-//@return | 11 | Every table this schema knows about (m1 quartet + d1 trio)
-.oq.schema.priv.all:`eq_m1_yfinance`futures_m1_yfinance`rateIndices_m1_yfinance`fx_m1_yfinance`futures_d1_yfinance`rateIndices_d1_yfinance`fx_d1_yfinance;
+//@return | 11 | Every table this schema knows about (m1 quartet + options + d1 trio)
+.oq.schema.priv.all:`eq_m1_yfinance`futures_m1_yfinance`rateIndices_m1_yfinance`fx_m1_yfinance`options_m1_yfinance`futures_d1_yfinance`rateIndices_d1_yfinance`fx_d1_yfinance;
 
 //@func   | .oq.schema.priv.procType
 //@return | -11 | this process's -procType, ` when start.q isn't loaded
