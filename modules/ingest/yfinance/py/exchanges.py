@@ -185,16 +185,18 @@ def _universe_nyse(spec: ExchangeSpec, args) -> pd.DataFrame:
     return df[["ticker", "code", "name"]].sort_values("code")
 
 
-_JPX_LIST = "https://www.jpx.co.jp/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xls"
+_JPX_LIST = "https://www.jpx.co.jp/markets/statistics-equities/misc/tvdivq0000001vg2-att/data_j.xlsx"
 
 
 def _universe_jpx(spec: ExchangeSpec, args) -> pd.DataFrame:
-    """JPX 'listed issues' file (data_j.xls). Fixed positional layout:
-    0 date, 1 code, 2 name, 3 market/product segment, 4-9 sector/scale.
-    Keep the domestic-stock segments (Prime / Standard / Growth, all tagged
-    with the substring 内国株式); drop ETF/ETN, REIT, PRO Market, foreign."""
+    """JPX 'listed issues' file (data_j.xlsx - JPX switched this from .xls
+    to .xlsx at the same resource ID at some point; confirmed by checking
+    the real page, not guessed). Fixed positional layout: 0 date, 1 code,
+    2 name, 3 market/product segment, 4-9 sector/scale. Keep the
+    domestic-stock segments (Prime / Standard / Growth, all tagged with
+    the substring 内国株式); drop ETF/ETN, REIT, PRO Market, foreign."""
     url = getattr(args, "url", None) or _JPX_LIST
-    raw = pd.read_excel(io.BytesIO(_get(url)), dtype=str)   # needs xlrd for .xls
+    raw = pd.read_excel(io.BytesIO(_get(url)), dtype=str)   # needs openpyxl for .xlsx
     raw = raw.rename(columns={raw.columns[1]: "code", raw.columns[2]: "name",
                               raw.columns[3]: "segment"})
     raw = raw[raw["code"].notna() & raw["code"].str.strip().str.len().gt(0)]

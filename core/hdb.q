@@ -21,6 +21,48 @@
 //@desc
 .oq.hdb.loadedDates:{[] @[get;`date;{`date$()}]};
 
+//@func   | .oq.hdb.primeCache
+//@desc
+//Touches every table's newest date partition right after a (re)load, so
+//the per-table .Q.pn partition-presence cache a fresh `\l` leaves unbuilt
+//gets built HERE - synchronously, server-side, on this process's own
+//time - instead of on whichever client's query happens to arrive first.
+//Without this, that first real query (almost always routed through a
+//gateway) pays the cold-scan cost itself; on a root with many thousands
+//of partitions that's been timed at over a minute (see core's own
+//startupEverything.sh prime_hdb step, previously the ONLY place this ever
+//happened, and only once, at boot) - comfortably past most gateway
+//readers' own query timeouts (e.g. openDash's fxResearch.js, 30s). A
+//timed-out query doesn't just fail once either: qSession.js's sync()
+//deliberately drops the whole socket on timeout (so a late reply can't be
+//misdelivered to a later request), so one cold query takes the entire
+//connection down for a reconnect cycle - surfacing as the HDB itself
+//"going down" for every OTHER concurrent request, not just the slow one.
+//Called from .oq.hdb.loadHDB itself (every caller - .init, the reload
+//timer, or a manual IPC .oq.hdb.loadHDB[] - benefits the same way), not
+//just at startup, since .oq.hdb.checkReload can re-trigger this any time
+//a new partition appears, same as it did for fxResearch_hdb.
+//Per-table, not all-at-once: one bad/empty table can't stop the rest from
+//priming.
+//
+//`i<1`, not a bare select: what actually populates .Q.pn is q resolving
+//the partition's files for the query, not how many rows get pulled back
+//- a row-number filter walks the exact same partition-resolution code
+//path but caps the result at 1 row/column instead of materializing the
+//whole day (select[n]'s take syntax looks like the obvious fit but is
+//'nyi against a partitioned table - confirmed live, not just an
+//assumption). Found 2026-11-16: on eq_m1_yfinance (16.45M rows in its
+//newest partition alone), the original bare `select from t` spiked this
+//process's heap to ~6.9GB priming ONE table - freed internally right
+//after (`.Q.w[]` showed `used` back at ~1MB, only `heap`/`peak` stayed
+//high) but q doesn't hand reserved heap back to the OS on its own, so it
+//read as a permanent ~4.4GB in Task Manager until a manual .Q.gc[]. The
+//`i<1` version measured ~192MB priming the same table/partition instead.
+//@desc
+.oq.hdb.primeCache:{[]
+ {[tn] @[{[t] count select from t where (date=exec max date from select date from t),i<1};tn;{[tn;e].util.log.ex[`WARN;`.oq.hdb.primeCache]"Failed to prime ",(string tn),": ",e}[tn]]} each tables[];
+ };
+
 //@func   | .oq.hdb.loadHDB
 //@desc
 //(Re)loads the on-disk partitioned database from .oq.hdb.root.
@@ -56,6 +98,7 @@
  // timer does the same `\l` every minute), so it runs unconditionally.
  @[.Q.chk;.oq.hdb.root;{[e].util.log.ex[`WARN;`.oq.hdb.loadHDB]".Q.chk (missing-partition backfill) failed: ",e}];
  @[system;"l ",1_string .oq.hdb.root;{[e].util.log.ex[`WARN;`.oq.hdb.loadHDB]"Reload after .Q.chk failed: ",e}];
+ .oq.hdb.primeCache[];
  .util.log.ex[`INFO;`.oq.hdb.loadHDB]"HDB load complete, tables: ",(.Q.s1 tables[]),", dates: ",.Q.s1 .oq.hdb.loadedDates[];
  };
 

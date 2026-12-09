@@ -7,3 +7,12 @@ modules/ingest/yfinance/logs/
 __pycache__/
 *.pyc
 .venv/
+
+# ingest data and scratch output - never commit (2026-12-09)
+modules/ingest/**/.stage/
+modules/ingest/**/.stage_*/
+modules/ingest/**/.stage_*.log
+modules/ingest/yfinance/hist_*/
+modules/ingest/yfinance/backup_*/
+modules/ingest/fxResearch/data/
+*.stackdump

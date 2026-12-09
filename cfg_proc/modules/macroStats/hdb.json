@@ -1,0 +1,22 @@
+{
+  "procType": "hdb",
+  "name": "macroStats_hdb",
+  "port": 5081,
+  "schema": "../schemas/schema_macroStats.q",
+  "utilities": [
+    "utils/timer.q",
+    "utils/handlers.q",
+    "utils/conn.q",
+    "utils/ipc.q",
+    "utils/servers.q",
+    "utils/perm.q"
+  ],
+  "libraries": [
+    "hdb.q",
+    "utils/gateway.q",
+    "query.q"
+  ],
+  "params": {
+    "hdbroot": "C:/data/macroStats"
+  }
+}

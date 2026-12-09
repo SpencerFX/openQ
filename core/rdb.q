@@ -114,9 +114,9 @@ upd:insert;
  if[null tpInfo`logFile;.util.log.ex[`WARN;`.oq.rdb.replayMissedTicks]"No log file known for ",string tpAddr;:(::)];
  logDir:`$"/" sv -1_"/" vs string tpInfo`logFile;
  if[not type key logDir;.util.log.ex[`WARN;`.oq.rdb.replayMissedTicks]"Log directory not visible locally: ",string logDir;:(::)];
- logs:key logDir;
- logs:logs where logs<=`$last "/" vs string tpInfo`logFile;
- logs:logs iasc logs;
+ // only the files since the last EOD rotation - see .util.core.tplogsToReplay
+ // (utils/core.q): the old name rule replayed every file on disk (2026-12-01)
+ logs:.util.core.tplogsToReplay[logDir;`$last "/" vs string tpInfo`logFile];
  .util.log.ex[`INFO;`.oq.rdb.replayMissedTicks]"Replaying ",(string count logs)," log segment(s)";
  {@[-11!;x;{[f;e].util.log.ex[`ERROR;`.oq.rdb.replayMissedTicks]"Error replaying ",(string f)," with: ",e}[x]]} each .Q.dd[logDir] each logs;
  };

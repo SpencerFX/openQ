@@ -16,9 +16,14 @@
   "params": {
     "hkscript": "../modules/ingest/yfinance/q/eod_housekeeping.q",
     "hkfreq": "0D00:01:00",
+    "tpaddr": ":localhost:5140",
     "idbaddr": ":localhost:5121",
     "hdbroot": "C:/data/db1/efx",
     "eodTriggerTime": "00:00:00.000",
-    "eodDayOffset": -1
+    "hdbaddr": ":localhost:5143",
+    "eodDayOffset": -1,
+    "eodSplitRule": "arrival",
+    "d1Table": "fx_d1_yfinance",
+    "d1HdbAddr": ":localhost:5092"
   }
 }

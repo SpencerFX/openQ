@@ -18,6 +18,7 @@
     "hkfreq": "0D00:01:00",
     "idbaddr": ":localhost:5022",
     "hdbroot": "C:/data/db1/mon",
-    "eodTriggerTime": "00:00:00.000"
+    "eodTriggerTime": "00:00:00.000",
+    "tpaddr": ":localhost:5020"
   }
 }

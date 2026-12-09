@@ -17,10 +17,13 @@ $ErrorActionPreference = "Stop"
 
 $scriptPath = "C:\Users\giant\Downloads\Work\Git\openQ\scripts\other\runCandlePatternDaily.ps1"
 $action = New-ScheduledTaskAction -Execute "powershell.exe" `
-  -Argument "-ExecutionPolicy Bypass -File `"$scriptPath`""
+  -Argument "-ExecutionPolicy Bypass -WindowStyle Hidden -File `"$scriptPath`""
 $trigger = New-ScheduledTaskTrigger -Daily -At "18:00"
+# -Hidden alone doesn't suppress the console window (that's -WindowStyle
+# Hidden above) - it only hides the task's entry from some Task Scheduler
+# UI views. Set anyway, same as scheduleMonHousekeepingWatchdog.ps1.
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -DontStopOnIdleEnd `
-  -ExecutionTimeLimit (New-TimeSpan -Minutes 30)
+  -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -Hidden
 
 Register-ScheduledTask -TaskName "openQ_candlePattern_daily" `
   -Action $action -Trigger $trigger -Settings $settings `

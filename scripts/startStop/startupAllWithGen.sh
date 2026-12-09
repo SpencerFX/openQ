@@ -36,6 +36,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 CORE="$ROOT/core"
 CFG="$ROOT/cfg_proc"
 LOGS="$ROOT/scripts/logs"
+source "$ROOT/scripts/startStop/lib/winproc.sh"
 DATA="$ROOT/examples/data"
 Q="${Q_BIN:-q}"
 PIDFILE="$LOGS/openq-all-gen.pids"
@@ -47,7 +48,7 @@ if ! command -v "$Q" > /dev/null 2>&1; then
   exit 1
 fi
 
-if [ -f "$PIDFILE" ] && kill -0 $(cut -d' ' -f2 "$PIDFILE" | head -1) 2>/dev/null; then
+if pidfile_any_alive "$PIDFILE"; then
   echo "openQ (all pipelines, with generator) already appears to be running (see $PIDFILE)." >&2
   echo "Stop it first with ./scripts/startStop/shutdownAllWithGen.sh before starting again." >&2
   exit 1

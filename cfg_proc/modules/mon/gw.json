@@ -1,0 +1,23 @@
+{
+  "procType": "gw",
+  "name": "mon_gw",
+  "port": 5025,
+  "utilities": [
+    "utils/timer.q",
+    "utils/handlers.q",
+    "utils/conn.q",
+    "utils/ipc.q",
+    "utils/servers.q",
+    "utils/perm.q"
+  ],
+  "libraries": [
+    "utils/gateway.q",
+    "query.q",
+    "gw.q",
+    "../modules/mon/gwRdbFollow.q"
+  ],
+  "params": {
+    "rdbaddr": ":localhost:5021",
+    "hdbaddr": ":localhost:5023"
+  }
+}

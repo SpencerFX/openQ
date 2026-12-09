@@ -1,0 +1,9 @@
+{
+  "name": "spread",
+  "version": "1.0.0",
+  "namespace": ".spread",
+  "description": "FX spread build-up & attribution",
+  "files": ["spread.q"],
+  "deps": [],
+  "exports": ["compose","decompose","waterfall","wavgBy","byTime","pctlBy","pctlByTime","shareByTime","byRegime","vsReference","onQuote","latest"]
+}

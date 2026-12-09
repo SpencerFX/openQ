@@ -1,0 +1,25 @@
+{
+  "procType": "idb",
+  "name": "futures_m1_yfinance_idb",
+  "port": 5108,
+  "schema": "../schemas/schema_yfinance.q",
+  "utilities": [
+    "utils/timer.q",
+    "utils/handlers.q",
+    "utils/conn.q",
+    "utils/ipc.q",
+    "utils/servers.q",
+    "utils/perm.q"
+  ],
+  "libraries": [
+    "save.q",
+    "idb.q"
+  ],
+  "params": {
+    "rdbaddr": ":localhost:5085",
+    "rdbaddr2": ":localhost:5137",
+    "idbroot": "../examples/data/futures_m1_yfinance/idb_staging",
+    "hdbroot": "C:/data/db1/futures",
+    "checkpointfreq": "0D00:15:00"
+  }
+}

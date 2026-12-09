@@ -100,18 +100,43 @@
  $[a1 and not a2;1h;a2 and not a1;2h;0Nh]
  };
 
+// In-memory floor for .oq.idb.nextSegment, alongside its own on-disk scan -
+// see that function's comment for why. -1 means "no floor yet" (nothing
+// harvested this cycle-run); reset to -1 by .oq.idb.eod/.discardStaged
+// since THEIR directory wipe is the one legitimate reason a lower segment
+// number should be reused (tomorrow's segment 0).
+.oq.idb.lastSegment:-1;
+
 //@func   | .oq.idb.nextSegment
 //@param  | root | -11 | Intraday segment root (-idbroot)
 //@return | -7 | The next sequential segment number to write - 0 if root is empty/missing
 //@desc
 //Segments are numbered 0,1,2,... under root, one per harvest cycle -
 //same "highest existing + 1, else 0" idiom a real kdb+tick TmpHDBWriter
-//uses for its own segment directories.
+//uses for its own segment directories. Takes the max of that disk scan
+//AND .oq.idb.lastSegment+1 (an in-memory floor updated after every
+//successful harvest - see .oq.idb.pivotAndHarvest) rather than trusting
+//the disk scan alone: found live 2026-11-16 on eq_m1_yfinance, where this
+//scan returned a lower max than was actually on disk moments after
+//segment 31 had just been written successfully (logged, no error) -
+//nextSegment then handed out 1 again, and .oq.save.publish's "replace
+//whatever's at this segment number" contract (see save.q) silently
+//overwrote/duplicated real same-day data under reused numbers for the
+//rest of the day (confirmed: 9 copies of some bars, 349k+ duplicate rows
+//pending one EOD). Exact disk-scan failure mode not pinned down (not a
+//q-level race - this process is single-threaded, so it isn't two
+//overlapping timer ticks), but a value that can only ever climb, backed
+//by this process's own successful writes rather than re-reading the
+//filesystem, can't regress regardless of cause - cheap insurance for a
+//check that otherwise runs it right back into the same bug.
 //@desc
 .oq.idb.nextSegment:{[root]
  found:@[key;root;`$()];
  found:found where found like "[0-9]*";
- $[0=count found;0;1+max "I"$string found]
+ diskNext:$[0=count found;0;1+max "I"$string found];
+ n:max (diskNext;.oq.idb.lastSegment+1);
+ if[n>diskNext;.util.log.ex[`WARN;`.oq.idb.nextSegment]"disk scan under :",(string root)," said next=",(string diskNext),", but in-memory floor says ",(string n)," - using the higher one"];
+ n
  };
 
 //@func   | .oq.idb.pivotAndHarvest
@@ -130,18 +155,22 @@
 //tables, so skipping the remote .oq.rdb.flush call would leave the
 //harvested rdb's memory growing forever even though everything in it is
 //already safely on disk.
+//
+//Returns 1b once a segment has been harvested, 0b when it couldn't pivot
+//(an rdb unreachable, or not exactly one active). The timer ignores it;
+//the EOD promotes (.oq.idb.eod, .oq.hk.splitEodBy) refuse to run on 0b.
 //@desc
 .oq.idb.pivotAndHarvest:{[]
  .oq.idb.h1:.oq.idb.connect[.oq.idb.addr1;.oq.idb.h1];
  .oq.idb.h2:.oq.idb.connect[.oq.idb.addr2;.oq.idb.h2];
  if[any null (.oq.idb.h1;.oq.idb.h2);
     .util.log.ex[`WARN;`.oq.idb.pivotAndHarvest]"Can't pivot - one or both rdb handles unavailable";
-    :(::)
+    :0b
    ];
  which:.oq.idb.whichActive[.oq.idb.h1;.oq.idb.h2];
  if[null which;
     .util.log.ex[`ERROR;`.oq.idb.pivotAndHarvest]"Can't pivot - both rdbs report the same active/standby state (expected exactly one active)";
-    :(::)
+    :0b
    ];
  activeH:$[which=1h;.oq.idb.h1;.oq.idb.h2];
  standbyH:$[which=1h;.oq.idb.h2;.oq.idb.h1];
@@ -154,9 +183,11 @@
 
  seg:.oq.idb.nextSegment[.oq.idb.root];
  .oq.save.eod[tabs;seg;.oq.idb.root];
+ .oq.idb.lastSegment:seg;
  .util.log.ex[`INFO;`.oq.idb.pivotAndHarvest]"Harvested segment ",(string seg)," from ",(string $[which=1h;.oq.idb.addr1;.oq.idb.addr2])," (",(", " sv {(string x),":",string count value x} each tabs),")";
  {[h;t] @[h;(`.oq.rdb.flush;t;.z.p);{[t;e].util.log.ex[`ERROR;`.oq.idb.pivotAndHarvest]"Failed to flush harvested rdb's ",(string t),": ",e}[t]]}[activeH] each tabs;
  {delete from x; update `g#sym from x}each tabs;
+ 1b
  };
 
 //@func   | .oq.idb.eod
@@ -170,7 +201,11 @@
 //first harvest starts at segment 0 again.
 //@desc
 .oq.idb.eod:{[dt]
- .oq.idb.pivotAndHarvest[];
+ // Refuse to promote unless the final harvest actually ran (2026-12-02):
+ // right after a restart the rdbs can still be replaying, and the 30 Nov
+ // 2026 late EOD carried on anyway. Signals, so the housekeeping process
+ // logs FAILED, writes no marker and retries on its next tick.
+ if[not .oq.idb.pivotAndHarvest[];'"EOD not run: final pivot-and-harvest could not run (rdbs unavailable or not exactly one active) - retry once both rdbs are up"];
  tabs:.oq.schema.tables[];
  {[dt;t] t set .oq.save.readSegments[t;.oq.idb.root]}[dt] each tabs;
  .oq.save.eod[tabs;dt;.oq.idb.hdbRoot];
@@ -195,7 +230,44 @@
  segs:@[key;.oq.idb.root;`$()];
  segs:segs where segs like "[0-9]*";
  {[root;s] .util.core.osRmdirTree .Q.dd[root;s]} [.oq.idb.root] each segs;
+ .oq.idb.lastSegment:-1;
  .util.log.ex[`INFO;`.oq.idb.eod]"Promoted ",(string dt)," to HDB root ",(string .oq.idb.hdbRoot),"; -idbroot cleared for tomorrow's segment 0";
+ };
+
+//@func   | .oq.idb.discardStaged
+//@desc
+//Companion to .oq.idb.eod for the one case that one refuses to handle:
+//the target day's HDB partition already has real data from something
+//OTHER than this pipeline (a historical backfill loader - see
+//modules/ingest/yfinance/q/eod_housekeeping.q's .oq.hk.hasForeignData).
+//That check exists so a scheduled promote can never overwrite a
+//legitimate, already-complete day with a partial live accumulation - but
+//by itself it only skips the OVERWRITE, not the write of ANY new segments
+//that keep landing every checkpoint cycle after the skip. Nothing else
+//ever clears -idbroot on that path, so it grows without bound, one
+//pivot's worth of dead weight per cycle forever - and worse, the header's
+//own invariant ("-idbroot only ever holds the CURRENT trading day's
+//segments") quietly stops being true the moment even one skip happens:
+//the NEXT genuinely-successful .oq.idb.eod would then union today's
+//segments together with every stale leftover one and stamp the whole lot
+//with a single new date, misdating real historical bars.
+//
+//Same segment-clearing tail as .oq.idb.eod, called instead of it (not
+//alongside) whenever hasForeignData is true: the foreign data already
+//covers this day (that's the entire premise of the guard that got us
+//here), so whatever this pipeline independently accumulated for the same
+//window is redundant, not requiring a rescue - discard it rather than
+//let it sit. Does NOT pivotAndHarvest first (unlike .oq.idb.eod): nothing
+//about a skip should touch which rdb is currently active, and leaving the
+//live in-memory table alone means its next normal checkpoint tick simply
+//writes segment 0 fresh, exactly as if this had been a clean day.
+//@desc
+.oq.idb.discardStaged:{[]
+ segs:@[key;.oq.idb.root;`$()];
+ segs:segs where segs like "[0-9]*";
+ {[root;s] .util.core.osRmdirTree .Q.dd[root;s]} [.oq.idb.root] each segs;
+ .oq.idb.lastSegment:-1;
+ .util.log.ex[`INFO;`.oq.idb.discardStaged]"Discarded ",(string count segs)," staged idb segment(s) under ",(string .oq.idb.root)," without publishing - foreign/backfilled HDB data already covers this window";
  };
 
 //@func   | .oq.idb.init

@@ -100,6 +100,10 @@
 //this with whatever's still buffered); a standalone eod.q process calling this has no such
 //buffer to worry about and just uses the result directly - see .oq.eod.run.
 //
+//Since 2026-12-02 sym columns are decoded against root/sym read from
+//disk, not the global sym that the history below assumed was always this
+//root's own - see the comment in the body.
+//
 //De-enumerates every symbol column immediately, right here, rather than
 //handing back the raw on-disk enum (type 20h-76h) representation .Q.en
 //wrote - confirmed as a REAL, previously-latent corruption bug, not just
@@ -127,7 +131,36 @@
  dir:.Q.dd[root;(dt;tabName)];
  if[0=count @[key;dir;0#`];:0#value tabName];
  dCols:@[get;`$(string dir),"/.d";{`$()}];
- flip dCols!{[dir;c] v:get .Q.dd[dir;c]; $[(type v) within 20 76h;`$string v;v]}[dir] each dCols
+ // dCols empty (no .d, or - the case that actually hit this - a .d file
+ // that exists but can't be read, e.g. zeroed out by a crash mid-write:
+ // confirmed directly against mon idb segment 84/{logs,pidstats,jobStatus},
+ // left all-zero by one of the sleep/resume hangs) must bail out the same
+ // way the missing-directory check above does. flip of a genuinely
+ // columnless dict (`symbol$())!()) signals `rank` in this kdb+ build even
+ // though it represents a perfectly valid "no data here" result - this
+ // was reaching that flip and taking down the whole scheduled EOD with
+ // it, every tick, since a segment's checkpoint columns are read before
+ // save.eod ever sees the row data.
+ if[0=count dCols;:0#value tabName];
+ // Decode enumerated (sym) columns against THIS root's own sym file, read
+ // here from disk - never the process's global `sym` (2026-12-02). The
+ // global only holds root/sym as a side effect of the last .Q.en call:
+ // empty in a freshly restarted idb (30 Nov 2026: the late EOD wrote fx and
+ // futures 11.29 with syms as index text `0`1`2...), or another root's list
+ // after an .Q.en[hdbRoot] (silently wrong names). Positions in a sym file
+ // never move and .Q.en writes it before the data, so it always covers
+ // every stored index; a missing or too-short file signals rather than
+ // decoding wrongly.
+ vals:{[dir;c] get .Q.dd[dir;c]}[dir] each dCols;
+ isEnum:{(type x) within 20 76h} each vals;
+ if[any isEnum;
+   symFile:.Q.dd[root;`sym];
+   dom:@[get;symFile;{[e] `symbol$()}];
+   idx:{"j"$x} each vals where isEnum;
+   if[(count dom)<=max {$[count x;max x;-1]} each idx;
+     '"readCheckpointed: ",(string symFile)," is missing or shorter than the stored sym indices"];
+   vals[where isEnum]:dom idx];
+ flip dCols!vals
  };
 
 //@func   | .oq.save.readSegments

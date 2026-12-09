@@ -32,6 +32,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 CORE="$ROOT/core"
 MODCFG="$ROOT/cfg_proc/modules/$MODULE"
 LOGS="$ROOT/scripts/logs"
+source "$ROOT/scripts/startStop/lib/hiddenSpawn.sh"
+source "$ROOT/scripts/startStop/lib/winproc.sh"
 # MODID: MODULE's own basename - identical to MODULE for every plain
 # (non-nested) module name, but for a nested one like yfinance/eq_m1_yfinance
 # (cfg_proc/modules/yfinance/<name>/ - see cfg_proc/modules/README.md) this
@@ -58,7 +60,7 @@ if ! command -v "$Q" > /dev/null 2>&1; then
   exit 1
 fi
 
-if [ -f "$PIDFILE" ] && kill -0 $(cut -d' ' -f2 "$PIDFILE" | head -1) 2>/dev/null; then
+if pidfile_any_alive "$PIDFILE"; then
   echo "openQ module '$MODULE' already appears to be running (see $PIDFILE)." >&2
   echo "Stop it first with ./scripts/startStop/shutdownAllByModule.sh $MODULE before starting again." >&2
   exit 1
@@ -70,8 +72,9 @@ mkdir -p "$LOGS" "$DATA/tplogs" "$DATA/hdb" "$DATA/idb_staging"
 start_proc() {
   local role="$1" config="$2"; shift 2
   echo "=== starting ${MODID}_${role} ($config) ==="
-  (cd "$CORE" && exec "$Q" initFromCfg.q -config "$config" "$@" > "$LOGS/bymod_${MODID}_${role}.log" 2>&1) &
-  echo "${MODID}_${role} $!" >> "$PIDFILE"
+  local pid
+  pid=$(hidden_spawn "$CORE" "$LOGS/bymod_${MODID}_${role}.log" truncate "$Q" initFromCfg.q -config "$config" "$@")
+  echo "${MODID}_${role} $pid" >> "$PIDFILE"
   sleep 1
 }
 

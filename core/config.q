@@ -40,6 +40,26 @@
 // refresh never promotes it into .util.start.CLP - the hkscript then reads
 // a null and silently falls back to 0.
 .util.start.add[`eodDayOffset;0b;"*";1b;1b;"0"];
+// -d1HdbAddr: the sibling daily table's HDB to notify after a promote,
+// alongside -hdbaddr (see eod_housekeeping.q's .oq.hk.notifyHdbReload).
+// Only meaningful when -d1Table is set. MUST be registered here (same
+// reason as eodDayOffset above).
+.util.start.add[`d1HdbAddr;0b;"*";1b;1b;""];
+// -d1Table: the sibling daily table eod_housekeeping.q's .oq.hk.rollupD1
+// derives from each promoted m1 day (futures/rateIndices housekeeping.json).
+// Was used by those configs but never registered here until 2026-12-01, so
+// it was silently dropped and the rollup never ran (futures_d1 empty from
+// 09.05, rateIndices_d1 from 09.04). MUST be registered here (same reason
+// as eodDayOffset above).
+.util.start.add[`d1Table;0b;"*";1b;1b;""];
+// -eodSplitRule: which date-splitting promote eod_housekeeping.q sends the
+// idb (core/eodSplit.q). "" = the default (eodDayOffset -1 modules split by
+// timestamp, offset-0 modules use .oq.idb.eod); "session" = date each bar
+// by the first weekday whose -eodTriggerTime is after barTime, merging late
+// bars into their own earlier day (eq_m1_yfinance, 2026-12-01); "arrival"
+// / "barTime" = date by that column, duplicates removed (2026-12-07). MUST be
+// registered here (same reason as eodDayOffset above).
+.util.start.add[`eodSplitRule;0b;"*";1b;1b;""];
 .util.start.add[`fhscript;0b;"*";1b;1b;""];
 // how often modules/analytics/report/cep.q's .report.refreshSafe timer
 // recomputes the cross-module Desk Risk & TCA report. Each refresh re-reads
@@ -55,5 +75,12 @@
 // each of its own log lines there (see that file). "" disables it; the mon
 // tp itself is skipped by init so it never publishes into its own feed.
 .util.start.add[`logtabaddr;0b;"*";1b;1b;":localhost:5020"];
+// opt-in for a tp with no EOD housekeeping process to call
+// .oq.tp.rotateDaily itself, off a plain midnight-UTC timer rather than
+// an EOD-triggered IPC call (see core/tp.q's .oq.tp.dailyTimerInit) - 1
+// for default/massive/spread; left unset (0) for mon/markout/
+// primefinance/the yfinance m1 modules, which already get the call from
+// their own housekeeping process and would otherwise rotate twice.
+.util.start.add[`dailyRotate;0b;"I";1b;1b;0i];
 
 .oq.info.config.loaded:1b;

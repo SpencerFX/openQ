@@ -1,0 +1,31 @@
+{
+  "procType": "hdb",
+  "name": "retail_hdb",
+  "port": 5126,
+  "schema": "../schemas/schema_retail_new.q",
+  "utilities": [
+    "utils/timer.q",
+    "utils/handlers.q",
+    "utils/conn.q",
+    "utils/ipc.q",
+    "utils/servers.q",
+    "utils/perm.q"
+  ],
+  "libraries": [
+    "hdb.q",
+    "utils/gateway.q",
+    "query.q",
+    "../modules/analytics/brokerTech/brokerTech.q",
+    "../modules/analytics/brokerTech/brokerTechFx.q",
+    "../modules/analytics/brokerTech/brokerTechSourceR.q",
+    "../modules/analytics/brokerTech/api.q",
+    "../modules/analytics/surveillance/surveillance.q",
+    "../modules/analytics/surveillance/api.q",
+    "../modules/analytics/traderTools/traderTools.q",
+    "../modules/analytics/traderTools/insights.q",
+    "../modules/analytics/traderTools/api.q"
+  ],
+  "params": {
+    "hdbroot": "C:/data/retail_new"
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "procType": "hdb",
+  "name": "weather_hdb",
+  "port": 5082,
+  "schema": "../schemas/schema_weather.q",
+  "utilities": [
+    "utils/timer.q",
+    "utils/handlers.q",
+    "utils/conn.q",
+    "utils/ipc.q",
+    "utils/servers.q",
+    "utils/perm.q"
+  ],
+  "libraries": [
+    "hdb.q",
+    "utils/gateway.q",
+    "query.q"
+  ],
+  "params": {
+    "hdbroot": "C:/data/weather"
+  }
+}

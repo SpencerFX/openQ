@@ -1,7 +1,7 @@
 {
   "procType": "tp",
   "name": "rateIndices_m1_yfinance_tp",
-  "port": 5080,
+  "port": 5079,
   "schema": "../schemas/schema_yfinance.q",
   "utilities": [
     "utils/timer.q",

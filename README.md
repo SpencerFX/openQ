@@ -72,13 +72,16 @@ library + handler registrations) and, optionally, its own feed handler.
 | `report` | 5080 cep only\*\* | none | Unifies spread+markout+primeFinance into one Desk Risk & TCA view |
 | `brokerTech` | 5077 hdb only\*\*\* | `schema_retail.q` | Retail FX/CFD brokerage & risk analytics (batch, over an existing HDB) - see "Retail brokerage analytics" |
 | `calendar` | 5078 hdb only\*\*\*\* | `schema_calendar.q` | fxStreet economic-calendar archive (batch ingest, own HDB) - see "Economic calendar" |
+| `macroStats` | 5081 hdb only\*\*\*\* | `schema_macroStats.q` | G10 central-bank policy/money-market rates (batch ingest, own HDB) - see "G10 macro rates" |
+| `weather` | 5082 hdb only\*\*\*\* | `schema_weather.q` | NWS forecasts + recent station observations, top 20 US cities (batch ingest, own HDB) - see "US weather" |
+| `weatherDWD` | 5086 hdb only\*\*\*\* | `schema_weatherDWD.q` | DWD daily climate summaries, 15 major German cities (batch ingest, own HDB, bulk-file shape) - see "German weather" |
 
 \* `eod` is a one-shot batch job, not a persistent server. \*\* `report`
 has no tp/rdb/idb/hdb of its own. \*\*\* `brokerTech`'s analytics are a
 batch script (`run.q`); the `hdb` process just fronts the read-only
-archive for gateway queries. \*\*\*\* `calendar` has no analytics library
-of its own (yet) - `modules/ingest/calendar/` writes the archive,
-`hdb` just fronts it. Every "rdb" cell is an active/standby
+archive for gateway queries. \*\*\*\* `calendar`/`macroStats`/`weather`/`weatherDWD`
+have no analytics library of their own (yet) - their `modules/ingest/*/`
+scripts write the archive, `hdb` just fronts it. Every "rdb" cell is an active/standby
 pair sharing one `rdb.json`. Run a module with
 `./scripts/startStop/startupAllByModule.sh <name>`, or by hand in order
 (`tp`&rarr;`cep`&rarr;`rdb -instance 1`&rarr;`rdb -instance 2`&rarr;`idb`&rarr;`hdb`)
@@ -265,10 +268,15 @@ q modules/analytics/brokerTech/run.q [-lookbackDays 180] [-top 15] \
   [-minTrades 10] [-signal <signalId>] [-csvDir <path>]
 ```
 
-`cfg_proc/modules/brokerTech/hdb.json` (port 5077) optionally fronts the
-same archive with the generic `hdb` role for gateway queries. See
-`modules/analytics/brokerTech/README.md` for the data dictionary, sign
-conventions, and per-function detail.
+The standalone `cfg_proc/modules/brokerTech/hdb.json` gateway (port
+5077) has been decommissioned - `cfg_proc/modules/retail/hdb.json`
+(port 5126, `C:/data/retail_new`) is a strict superset of this archive (the
+original mql5 scrape unioned with myfxbook's) and already serves
+`/api/brokertech*` via this same module's unchanged analytics, through
+`brokerTechSourceR.q`'s adapter. See `modules/analytics/brokerTech/
+README.md` for the data dictionary, sign conventions, per-function
+detail, and what's different about this module's original (now-
+unfronted) mql-only archive.
 
 ## Economic calendar
 
@@ -296,6 +304,74 @@ the generic `hdb` role for gateway/qcon queries. Every event keeps
 fxStreet's own `eventId` (guid) release over release, so a single
 recurring event's own time series is keyed on `eventId`, not the
 `event` headline text alone - see `modules/ingest/calendar/README.md`.
+
+## G10 macro rates
+
+`modules/ingest/macroStats/` pulls each G10 currency's policy rate and a
+short-term money-market reference rate directly from the issuing central
+bank's own free, key-free API or CSV export (FRED, ECB, BoE, SNB, BoC,
+RBA, BOJ, Norges Bank - no HTML scraping, no third-party aggregator) into
+its own date-partitioned HDB (`C:/data/macroStats`, `schema_macroStats.q`'s
+`macroRate` table; 8/10 currencies wired - NZD and SEK, and NOK's money-market
+leg, have no confirmed free endpoint yet, see the module README's "Known
+gaps"). Same openQ-owned, schema-driven shape as `calendar` above: a
+stdlib-only Python script (`py/fetch_sources.py`) normalizes every
+source's own format into one `|`-delimited staging file, and
+`q/load_macroStats.q` writes/overwrites date partitions from it.
+
+```
+python modules/ingest/macroStats/py/fetch_sources.py                       # every wired source
+python modules/ingest/macroStats/py/fetch_sources.py --currency USD,EUR,CAD # a subset
+```
+
+`cfg_proc/modules/macroStats/hdb.json` (port 5081) fronts the archive
+with the generic `hdb` role - see `modules/ingest/macroStats/README.md`
+for the full source matrix.
+
+## US weather
+
+`modules/ingest/weather/` pulls live forecasts and recent station
+observations for the top 20 US cities (by city-proper population) from
+NOAA's National Weather Service API (`api.weather.gov` - free, no key,
+US-only) into its own date-partitioned HDB (`C:/data/weather`,
+`schema_weather.q`'s `wxObservation`/`wxForecast` tables). Same
+openQ-owned, schema-driven shape as `calendar`/`macroStats` above.
+`wxObservation` only holds NWS's own rolling ~1-week window per
+station - it's not a deep historical archive the way `macroStats` is,
+and grows only by re-running the ingest regularly; `wxForecast`
+overwrites each date's periods with NWS's latest view on every run.
+
+```
+python modules/ingest/weather/py/fetch_sources.py                        # all 20 cities
+python modules/ingest/weather/py/fetch_sources.py --city New_York,Chicago # a subset
+```
+
+`cfg_proc/modules/weather/hdb.json` (port 5082) fronts the archive with
+the generic `hdb` role - see `modules/ingest/weather/README.md` for the
+city list and column reference.
+
+## German weather
+
+`modules/ingest/weatherDWD/` pulls daily climate summaries for 15 major
+German cities from DWD's (Deutscher Wetterdienst) open-data server
+(`opendata.dwd.de` - free, no key; confirmed live 2026-10-31) into its
+own date-partitioned HDB (`C:/data/weatherDWD`, `schema_weatherDWD.q`'s
+`dwdDaily` table). **Different shape** from `weather`/`macroStats`
+above: DWD has no per-query API for this data - it publishes one ZIP
+per station (DWD's own `~1.5`-year "recent" rolling window), so
+`py/fetch_sources.py` downloads+unzips+parses a bulk file per station
+rather than calling an endpoint. Dortmund has no currently-active DWD
+station and is substituted with Bochum - see the module README's
+"Known gaps".
+
+```
+python modules/ingest/weatherDWD/py/fetch_sources.py                      # all 15 cities
+python modules/ingest/weatherDWD/py/fetch_sources.py --city Berlin,Hamburg # a subset
+```
+
+`cfg_proc/modules/weatherDWD/hdb.json` (port 5086) fronts the archive
+with the generic `hdb` role - see `modules/ingest/weatherDWD/README.md`
+for the city list and column reference.
 
 ## Monitoring & logging
 

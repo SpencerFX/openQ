@@ -298,6 +298,21 @@
 // subdirectory is moved across (landing correctly as root/dt/tabName
 // alongside whatever's already there), and the now-empty stage wrapper
 // is removed directly.
+//
+// root/dt/tabName can ALSO already exist by itself even on a date this
+// exact call has never written before - a live process with this same
+// root loaded (e.g. an hdb's once-a-minute .oq.hdb.checkReload) runs
+// .Q.chk on every reload, which backfills an EMPTY splay for tabName
+// into any partition missing it, the moment tabName becomes a known
+// table anywhere else in the root. That backfill can land on root/dt
+// between two saveHealth runs with no code here involved at all. An
+// osMove onto that already-existing tabName dir hits the exact same
+// move-into-existing-dir nesting as above (root/dt/tabName/tabName,
+// with the stale empty stub left sitting at root/dt/tabName where `\l`
+// actually finds it) - found the hard way re-running this scan months
+// apart on a live, shared -monroot. Clear any such stub first so the
+// move is a clean replace, same "replace, don't merge" contract
+// .oq.save.publish already gives every other table in this repo.
 //@desc
 .oq.hk.saveHealth:{[health;root;tabName]
   {[health;root;tabName;d]
@@ -306,7 +321,8 @@
     .oq.save.saveTable[tabName;d;stage;root];
     dest:.Q.dd[root;`$string d];
     $[count key dest;
-      [.util.core.osMove[.Q.dd[stage;tabName];.Q.dd[dest;tabName]];
+      [if[count key .Q.dd[dest;tabName];.util.core.osRmdirTree .Q.dd[dest;tabName]];
+       .util.core.osMove[.Q.dd[stage;tabName];.Q.dd[dest;tabName]];
        .util.core.osRmdir stage];
       .oq.save.publish[stage;root;d]
      ];

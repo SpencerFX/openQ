@@ -1,0 +1,9 @@
+{
+  "name": "deskx",
+  "version": "0.1.0",
+  "namespace": ".deskx",
+  "description": "Example composite package: spread + fxmath",
+  "files": ["deskx.q"],
+  "deps": ["spread>=1.0.0", "fxmath^1.0.0"],
+  "exports": ["spreadPips"]
+}

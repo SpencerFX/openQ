@@ -146,6 +146,19 @@
 
 .brk.src.monthly:{[] monthly};
 
+//@func   | .brk.src.firstTradeDates
+//@param  | sDate | date
+//@param  | eDate | date
+//@desc
+// Each signal's first trade date/time in [sDate;eDate] via a narrow column
+// scan - no fixProfit, no other adapter cost - used by .brk.ml.* to find
+// genuinely NEW providers without paying the full .brk.src.trade cost just
+// to find a min date. Default: `trade` already carries a plain signalId.
+//@desc
+.brk.src.firstTradeDates:{[sDate;eDate]
+  0!select firstTrade:min openTime by signalId from
+    select signalId,openTime from trade where date within (sDate;eDate)};
+
 //--------------------------------------------------------------------
 // Exposure & concentration (.brk.expo.*)
 //--------------------------------------------------------------------
@@ -655,6 +668,176 @@
     neg sum t`commission;
     sum led`profit)};
 
+//@func  | .brk.rev.daily
+//@param  | trades | table
+//@desc
+// The whole book's consolidated margin (same bBookPnl/commissionRev/
+// swapRev/totalRev/revPerLot shape as .brk.rev.byInstrument, and same
+// "if everything were internalised" convention as .brk.book.brokerPnl's
+// bBookTotalRev - this is NOT already netted against .brk.book.recommend's
+// A/B routing split, it's the raw consolidated-book figure), one row per
+// calendar date - every provider, every broker, summed together. This is
+// the whole point: individual providers trade through many different
+// underlying brokerages (see sig_mql's `broker` / .brk.broker.tag), and
+// .brk.rev.summary/.byInstrument only ever look at ONE window total, not
+// a day-by-day trend - this is what a "Book Margin" dashboard page needs
+// for its daily snapshot history.
+//@desc
+.brk.rev.daily:{[trades]
+  t:.brk.executed trades;
+  if[not count t;:([] date:`date$(); nTrades:`long$(); totalLots:`float$();
+    clientNetProfit:`float$(); bBookPnl:`float$(); commissionRev:`float$();
+    swapRev:`float$(); totalRev:`float$(); revPerLot:`float$())];
+  r:select nTrades:count i, totalLots:sum volume,
+      clientNetProfit:sum profit, bBookPnl:neg sum profit,
+      commissionRev:neg sum commission, swapRev:neg sum swap
+    by date from t;
+  r:update totalRev:bBookPnl+commissionRev+swapRev from r;
+  r:update revPerLot:?[totalLots>0; totalRev%totalLots; 0n] from r;
+  `date xasc 0!r};
+
+//@func  | .brk.rev.dailyByInstrument
+//@param  | trades | table
+//@desc
+// .brk.rev.daily's per-(date,symbol) breakdown - "which pairs are making
+// the consolidated book money, and on which day" - the by-pair half of
+// the same Book Margin dashboard, at daily granularity so the frontend
+// can slice either "today, by pair" or "one pair, over time" from one
+// query without a second HDB round-trip.
+//@desc
+.brk.rev.dailyByInstrument:{[trades]
+  t:.brk.executed trades;
+  if[not count t;:([] date:`date$(); symbol:`symbol$(); nTrades:`long$(); totalLots:`float$();
+    clientNetProfit:`float$(); bBookPnl:`float$(); commissionRev:`float$();
+    swapRev:`float$(); totalRev:`float$(); revPerLot:`float$())];
+  r:select nTrades:count i, totalLots:sum volume,
+      clientNetProfit:sum profit, bBookPnl:neg sum profit,
+      commissionRev:neg sum commission, swapRev:neg sum swap
+    by date,symbol from t;
+  r:update totalRev:bBookPnl+commissionRev+swapRev from r;
+  r:update revPerLot:?[totalLots>0; totalRev%totalLots; 0n] from r;
+  `date`symbol xasc 0!r};
+
+//@func   | .brk.rev.priv.routedTrades
+//@param  | trades | table
+//@param  | equity | table
+//@desc
+// Shared by .brk.rev.dailyRouted/.dailyRoutedByInstrument: joins each
+// trade onto its signal's .brk.book.recommend route (a whole-window
+// decision, same route applied to every day/trade that signal has - the
+// toxScore/clientNetProfit/totalLots the route is based on are themselves
+// window-level stats, so there's no meaningful "route for just this one
+// day"), then computes each trade's own routed revenue contribution:
+//   A     -> commission only (hedged - the desk never sees the client's
+//            market P&L or swap, both pass through to the LP)
+//   B     -> the full bBookPnl+commission+swap (internalised)
+//   SPLIT -> cfg`splitHedgeFrac blend of the two, same as
+//            .brk.book.recommend's own book-level SPLIT blend, just
+//            applied per trade so it aggregates correctly by day/symbol
+//@desc
+.brk.rev.priv.routedTrades:{[trades;equity]
+  t:.brk.executed trades;
+  if[not count t;:t];
+  rec:.brk.book.recommend[trades;equity];
+  rmap:`signalId xkey select signalId,route from rec;
+  t:t lj rmap;
+  t:update route:`B^route from t; // a signal .brk.book.recommend never scored (shouldn't happen) defaults to B
+  hf:.brk.cfg`splitHedgeFrac;
+  update routedRev:?[route=`A;neg commission;
+      ?[route=`B;(neg profit)+(neg commission)+(neg swap);
+        (hf*neg commission)+(1f-hf)*((neg profit)+(neg commission)+(neg swap))]] from t};
+
+//@func   | .brk.rev.dailyRouted
+//@param  | trades | table
+//@param  | equity | table
+//@desc
+// .brk.rev.daily's counterpart under the ACTUAL A/B/SPLIT routing policy
+// (.brk.book.recommend) instead of the "everything internalised" totalRev
+// convention - "what does the desk actually make per day, given how it
+// really routes flow", not the raw consolidated-book figure.
+//@desc
+.brk.rev.dailyRouted:{[trades;equity]
+  t:.brk.rev.priv.routedTrades[trades;equity];
+  if[not count t;:([] date:`date$(); nTrades:`long$(); totalLots:`float$();
+    clientNetProfit:`float$(); routedRev:`float$(); revPerLot:`float$())];
+  r:select nTrades:count i, totalLots:sum volume, clientNetProfit:sum profit,
+      routedRev:sum routedRev
+    by date from t;
+  r:update revPerLot:?[totalLots>0; routedRev%totalLots; 0n] from r;
+  `date xasc 0!r};
+
+//@func   | .brk.rev.dailyRoutedByInstrument
+//@param  | trades | table
+//@param  | equity | table
+//@desc
+// .brk.rev.dailyRouted's per-(date,symbol) breakdown - same routed-revenue
+// convention, split by pair.
+//@desc
+.brk.rev.dailyRoutedByInstrument:{[trades;equity]
+  t:.brk.rev.priv.routedTrades[trades;equity];
+  if[not count t;:([] date:`date$(); symbol:`symbol$(); nTrades:`long$(); totalLots:`float$();
+    clientNetProfit:`float$(); routedRev:`float$(); revPerLot:`float$())];
+  r:select nTrades:count i, totalLots:sum volume, clientNetProfit:sum profit,
+      routedRev:sum routedRev
+    by date,symbol from t;
+  r:update revPerLot:?[totalLots>0; routedRev%totalLots; 0n] from r;
+  `date`symbol xasc 0!r};
+
+//@func   | .brk.rev.priv.idealTrades
+//@param  | trades | table
+//@desc
+// Shared by .brk.rev.dailyIdeal/.dailyIdealByInstrument: the THEORETICAL
+// BEST-CASE routing, not the deterministic engine's - each signal routed
+// to WHICHEVER of A or B actually paid off better over the whole window
+// (perfect hindsight, no SPLIT compromise, no toxicity/equity signal
+// needed - just .brk.book.brokerPnl's own aBookRev vs bBookTotalRev).
+// This is the ceiling .brk.rev.dailyRouted's real, explainable rule is
+// being measured against, same "oracle" comparison point used when this
+// whole routing story was first built (a per-signal max(A,B) choice beats
+// .brk.book.recommend's 3-way rule on raw $, precisely because the rule
+// also weighs concentration risk via SPLIT - see [[brokertech-dashboard]]).
+//@desc
+.brk.rev.priv.idealTrades:{[trades]
+  t:.brk.executed trades;
+  if[not count t;:t];
+  bp:.brk.book.brokerPnl trades;
+  rmap:`signalId xkey select signalId, idealRoute:?[aBookRev>bBookTotalRev;`A;`B] from bp;
+  t:t lj rmap;
+  t:update idealRoute:`B^idealRoute from t; // a signal .brk.book.brokerPnl never scored (shouldn't happen) defaults to B
+  update idealRev:?[idealRoute=`A;neg commission;(neg profit)+(neg commission)+(neg swap)] from t};
+
+//@func   | .brk.rev.dailyIdeal
+//@param  | trades | table
+//@desc
+// .brk.rev.dailyRouted's ceiling: per-day consolidated revenue under
+// perfect-hindsight per-signal A/B routing (.brk.rev.priv.idealTrades),
+// no SPLIT, no equity table needed.
+//@desc
+.brk.rev.dailyIdeal:{[trades]
+  t:.brk.rev.priv.idealTrades trades;
+  if[not count t;:([] date:`date$(); nTrades:`long$(); totalLots:`float$();
+    clientNetProfit:`float$(); idealRev:`float$(); revPerLot:`float$())];
+  r:select nTrades:count i, totalLots:sum volume, clientNetProfit:sum profit,
+      idealRev:sum idealRev
+    by date from t;
+  r:update revPerLot:?[totalLots>0; idealRev%totalLots; 0n] from r;
+  `date xasc 0!r};
+
+//@func   | .brk.rev.dailyIdealByInstrument
+//@param  | trades | table
+//@desc
+// .brk.rev.dailyIdeal's per-(date,symbol) breakdown.
+//@desc
+.brk.rev.dailyIdealByInstrument:{[trades]
+  t:.brk.rev.priv.idealTrades trades;
+  if[not count t;:([] date:`date$(); symbol:`symbol$(); nTrades:`long$(); totalLots:`float$();
+    clientNetProfit:`float$(); idealRev:`float$(); revPerLot:`float$())];
+  r:select nTrades:count i, totalLots:sum volume, clientNetProfit:sum profit,
+      idealRev:sum idealRev
+    by date,symbol from t;
+  r:update revPerLot:?[totalLots>0; idealRev%totalLots; 0n] from r;
+  `date`symbol xasc 0!r};
+
 //--------------------------------------------------------------------
 // Risk-threshold breach alerts (.brk.alert.*)
 //--------------------------------------------------------------------
@@ -754,14 +937,358 @@
   idx:where not null hits;
   $[0=count idx; `UNKNOWN; hits first idx]};
 
+// (canonical broker; lowercase like-patterns) for matching the STRUCTURED
+// broker-code fields (sig_mql.broker / sig_myfxbook.broker via .brk.src.
+// sig[]'s optional `rawBroker` column) - unlike .brk.broker.keywords
+// (built for free-text names, space-padded to protect short tokens like
+// "xm" from mid-word false positives), a broker CODE is a controlled
+// vocabulary, so plain unpadded substring matching is safe. Found by
+// surveying retail_hdb's real distinct broker codes (436 raw variants
+// across both platforms; 98%+ of providers on both platforms actually
+// carry one) - ordered most-specific first so a look-alike-but-different
+// broker (ICE Markets / ICM Capital vs IC Markets, RoboMarkets vs
+// RoboForex) is never swallowed by a broader pattern checked later.
+// Deliberately not exhaustive of the full long tail (436 raw variants,
+// many n<5) - covers every broker with meaningful volume; a genuinely
+// rare/unrecognised code still falls through to name-parsing, then
+// `UNKNOWN, same as before this existed. See brokertech_dashboard.md for
+// the real before/after UNKNOWN-rate numbers.
+.brk.broker.rawPatterns:(
+  (`$"ICE Markets";     (enlist "icemarkets"));
+  (`$"ICM Capital";     (enlist "icmcapital"));
+  (`$"IC Markets";      ("icmarkets";"ic trading"));
+  (`Pepperstone;        (enlist "pepperstone"));
+  (`$"FP Markets";      ("fpmarkets";"fp markets"));
+  (`Eightcap;           (enlist "eightcap"));
+  (`Exness;             (enlist "exness"));
+  (`$"VT Markets";      (enlist "vtmarkets"));
+  (`Vantage;            (enlist "vantage"));
+  (`RoboMarkets;        (enlist "robomarkets"));
+  (`RoboForex;          ("roboforex";"robo forex"));
+  (`Tickmill;           (enlist "tickmill"));
+  (`Darwinex;           (enlist "darwinex"));
+  (`OANDA;              (enlist "oanda"));
+  (`Alpari;             (enlist "alpari"));
+  (`FXTM;               ("fxtm";"forextimefxtm"));
+  (`Fusion;             (enlist "fusion"));
+  (`Blueberry;          (enlist "blueberry"));
+  (`XM;                 (enlist "xm"));
+  (`FBS;                (enlist "fbs"));
+  (`Axi;                ("axitrader";"axiory";"axi"));
+  (`Headway;            (enlist "headway"));
+  (`Weltrade;           (enlist "weltrade"));
+  (`$"Capital Point Trading"; (enlist "capitalpointtrading"));
+  (`$"TradeMax Global"; ("trademaxglobal";"tmgm"));
+  (`$"HF Markets";      ("hfmarkets";"hf markets"));
+  (`$"Lite Finance";    ("litefinance";"lite finance";"liteforex"));
+  (`FTMO;               (enlist "ftmo"));
+  (`FxPro;              (enlist "fxpro"));
+  (`InstaForex;         (enlist "instaforex"));
+  (`$"Ultima Markets";  ("ultimamarkets";"ultima markets"));
+  (`$"PU Prime";        ("puprime";"pu prime"));
+  (`Bybit;              (enlist "bybit"));
+  (`Swissquote;         (enlist "swissquote"));
+  (`Admirals;           ("admiralsgroup";"admiralssc";"admiral markets"));
+  (`$"Global Prime";    ("globalprime";"global prime"));
+  (`AMarkets;           (enlist "amarkets"));
+  (`Valetax;            (enlist "valetax"));
+  (`$"Moneta Markets";  ("monetamarkets";"moneta markets"));
+  (`$"MEX Atlantic";    ("mexatlantic";"mex atlantic"));
+  (`ThinkMarkets;       (enlist "thinkmarkets"));
+  (`JustMarkets;        ("justmarkets";"just2trade"));
+  (`GoMarkets;          (enlist "gomarkets"));
+  (`AvaTrade;           (enlist "avatrade"));
+  (`TitanFX;            (enlist "titanfx"));
+  (`Dukascopy;          (enlist "dukascopy"));
+  (`LMAX;               (enlist "lmax"));
+  (`OctaFX;             ("octafx";"octa"));
+  (`Deriv;              (enlist "deriv"));
+  (`FXCM;               (enlist "fxcm"));
+  (`$"Maxrich Group";   (enlist "maxrichgroup"));
+  (`$"FP Trading";      (enlist "fptradingllc"));
+  (`$"Neotech Financial"; (enlist "neotechfinancialservices"));
+  (`$"BlackBull Markets"; ("blackbullmarkets";"blackbull markets"));
+  (`$"Hantec Markets";  ("hantecmarkets";"hantec markets"));
+  (`$"EC Markets";      (enlist "ecmarkets"));
+  (`$"EBC Financial Group"; (enlist "ebcfinancialgroup"));
+  (`StarTrader;         ("startrader";"star trader"));
+
+  // --- extended 2026-09-17: every remaining raw code that showed up as
+  // UNKNOWN despite carrying a real rawBroker value (275 distinct codes,
+  // 838 providers - see brokertech_dashboard.md for how these were found:
+  // .brk.broker.tag was resolving a rawBroker code for the vast majority
+  // of "UNKNOWN" providers, it just wasn't in this list yet). Same
+  // most-specific-first ordering rule as above - the handful of very
+  // short/generic patterns at the very end (ig, xs, bcr, ...) are placed
+  // deliberately last so any longer code that happens to contain them as
+  // a substring (e.g. "BigGlobalMarkets" contains "ig") resolves to its
+  // OWN, earlier, more specific entry first.
+  (`$"4xCube";          (enlist "4xcube"));
+  (`$"Alfa-Forex";      (enlist "alfaforex"));
+  (`Elev8;              (enlist "elev8"));
+  (`$"Forex Club";      (enlist "forexclub"));
+  (`Monex;              (enlist "monex"));
+  (`eGlobal;            (enlist "eglobal"));
+  (`InstaFinance;       (enlist "instafinance"));
+  (`FINAM;              ("finam";"finamforex"));
+  (`$"Fortune Prime Global"; ("fortuneprime";"fortune prime"));
+  (`$"Gaitame Finest";  (enlist "gaitamefinest"));
+  (`Infinox;            (enlist "infinox"));
+  (`Finex;              (enlist "finexbisnissolusi"));
+  (`$"Valbury Asia Futures"; (enlist "valburyasiafutures"));
+  (`XPMT5;              (enlist "xpmt5"));
+  (`Coinexx;            (enlist "coinexx"));
+  (`$"Key to Markets";  ("keytomarkets";"key to markets"));
+  (`$"Mohicans Markets"; (enlist "mohicansmarkets"));
+  (`$"Trijaya Pratama Futures"; (enlist "trijayapratamafutures"));
+  (`WeMasterTrade;      (enlist "wemastertrade"));
+  (`ActivTrades;        (enlist "activtrades"));
+  (`$"Orbis Securities"; (enlist "orbissecurities"));
+  (`LandPrime;          (enlist "landprime"));
+  (`$"ACY Securities";  (enlist "acysecurities"));
+  (`Dupoin;             (enlist "dupoin"));
+  (`$"Exclusive Markets"; ("exclusivemarkets";"exclusive markets"));
+  (`$"FPM Trading";     (enlist "fpmtrading"));
+  (`$"GBE Brokers";     (enlist "gbe"));
+  (`DidiMax;            (enlist "didimax"));
+  (`QuickPro;           (enlist "quickpro"));
+  (`iFunds;             (enlist "ifunds"));
+  (`$"Blaze Markets";   (enlist "blazemarkets"));
+  (`DooPrime;           (enlist "dootechnology"));
+  (`Earnex;             (enlist "earnex"));
+  (`Exispro;            (enlist "exispro"));
+  (`$"FXTRADING.com";   (enlist "fxtrading.com"));
+  (`$"GTC Global";      (enlist "gtcglobal"));
+  (`$"MYFX Markets";    (enlist "myfx"));
+  (`OvalX;              (enlist "oval"));
+  (`$"Trading Pro International"; (enlist "tradingprointernational"));
+  (`$"Wingo Group";     (enlist "wingogroup"));
+  (`$"Xelite Markets";  (enlist "xelitemarkets"));
+  (`xChief;             (enlist "xchief"));
+  (`AquaFunded;         (enlist "aquafunded"));
+  (`$"BCM Markets";     (enlist "bcmmarkets"));
+  (`$"BCS Forex";       (enlist "bcsforex"));
+  (`Bitget;             (enlist "bitget"));
+  (`$"CMC Markets";     (enlist "cmcmarkets"));
+  (`$"CWG Markets";     (enlist "cwgmarkets"));
+  (`$"Clear Investimentos"; (enlist "clearinvestimentos"));
+  (`$"D Prime";         ("dprime";"d prime"));
+  (`Equiti;             (enlist "equiti"));
+  (`$"Finotive Markets"; (enlist "finotivemarkets"));
+  (`Innohedge;          (enlist "innohedge"));
+  (`InterStellar;       (enlist "interstellar"));
+  (`Lirunex;            (enlist "lirunex"));
+  (`$"Maxain Group";    (enlist "maxaingroup"));
+  (`$"Raise Global";    (enlist "raiseglobal"));
+  (`$"Windsor Brokers"; (enlist "windsorbrokers"));
+  (`$"Zeal Capital Market"; (enlist "zealcapitalmarket"));
+  (`AAAFX;              (enlist "aaafx"));
+  (`$"Blackwell Global"; (enlist "blackwellglobal"));
+  (`$"DLS Markets";     (enlist "dlsmarkets"));
+  (`$"Equity Edge";     (enlist "equityedge"));
+  (`FXGiants;           (enlist "fxgiants"));
+  (`$"Grand Markets";   (enlist "grandmarkets"));
+  (`$"IntBusiness Futures"; (enlist "intbusinessfutures"));
+  (`Leverate;           (enlist "leverate"));
+  (`$"MRG Mega";        (enlist "mrgmega"));
+  (`$"Make Capital";    (enlist "makecapital"));
+  (`Neex;               (enlist "neex"));
+  (`OneRoyal;           (enlist "oneroyal"));
+  (`PlexyTrade;         (enlist "plexytrade"));
+  (`$"Rann Forex";      (enlist "rannforex"));
+  (`$"STP Trading";     (enlist "stptrading"));
+  (`$"TD Markets";      (enlist "tdmarkets"));
+  (`$"TM Financials";   (enlist "tmfinancials"));
+  (`$"Up Global Markets"; (enlist "upglobalmarkets"));
+  (`Upcomers;           (enlist "upcomers"));
+  (`$"Varchev Finance"; (enlist "varchev"));
+  (`WeTrade;            (enlist "wetrade"));
+  (`Afterprime;         (enlist "afterprime"));
+  (`$"AudaCity Capital"; (enlist "audacity"));
+  (`$"BOSSA FX";        (enlist "bossafx"));
+  (`$"Bitrage Capital Markets"; (enlist "bitragecapitalmarkets"));
+  (`BullWaves;          (enlist "bullwaves"));
+  (`$"CPT Markets";     (enlist "cptmarkets"));
+  (`$"Capital.com";     (enlist "capital.com"));
+  (`CribMarket;         (enlist "cribmarket"));
+  (`$"Cronos Markets";  (enlist "cronosmarkets"));
+  (`$"DBG Markets";     (enlist "dbgmarkets"));
+  (`$"Equal Markets";   (enlist "equalmarkets"));
+  (`$"FTM Brokers";     (enlist "ftmbrokers"));
+  (`FXCC;               (enlist "fxcc"));
+  (`FXOpen;             (enlist "fxopen"));
+  (`$"FOREX.com";       (enlist "forex.com"));
+  (`Forex4you;          (enlist "forex4you"));
+  (`Fyntura;            (enlist "fyntura"));
+  (`$"Genial Investimentos"; (enlist "genialinvestimentos"));
+  (`$"Handal Semesta";  (enlist "handalsemesta"));
+  (`IronFX;             (enlist "ironfx"));
+  (`$"JT Markets";      (enlist "jtmarkets"));
+  (`$"KVB Futures";     (enlist "kvbfutures"));
+  (`$"KVB Prime";       (enlist "kvbprime"));
+  (`$"King William Street Fund"; (enlist "kingwilliamstreet"));
+  (`M4Markets;          (enlist "m4markets"));
+  (`Markets4you;        (enlist "markets4you"));
+  (`$"Neo Markets";     (enlist "neomarkets"));
+  (`NomoTrade;          (enlist "nomotrade"));
+  (`OrbiTrade;          (enlist "orbitrade"));
+  (`$"Ox Securities";   ("oxsecurities";"ox securities"));
+  (`$"Power Trading";   (enlist "powertrading"));
+  (`$"Prime Codex";     (enlist "primecodex"));
+  (`$"Purple Trading";  ("purpletrading";"purple trading"));
+  (`$"Rockfort Markets"; (enlist "rockfortmarkets"));
+  (`$"Sterling Gent Trading"; (enlist "sterlinggent"));
+  (`$"Switch Markets";  (enlist "switchmarkets"));
+  (`$"TP Trades Group"; (enlist "tptradesgroup"));
+  (`TeleTrade;          (enlist "teletrade"));
+  (`TradeSmart;         (enlist "tradesmart"));
+  (`Tradeview;          (enlist "tradeview"));
+  (`$"Trading.com";     (enlist "trading.commarkets"));
+  (`Vellouris;          (enlist "vellouris"));
+  (`TegasFX;            (enlist "tegasfx"));
+  (`$"ACCM International"; (enlist "accmintl"));
+  (`ATFX;               (enlist "atfx"));
+  (`$"AUS Commercial";  (enlist "auscommercial"));
+  (`AIPrime;            (enlist "aiprime"));
+  (`$"Amillex Global";  (enlist "amillexglobal"));
+  (`$"Anzo Capital";    (enlist "anzocapital"));
+  (`$"Aron Markets";    (enlist "aronmarkets"));
+  (`$"Assets Global";   (enlist "assetsglobal"));
+  (`$"Auric International Markets"; (enlist "auricinternational"));
+  (`$"Aurora Explore";  (enlist "auroraexplore"));
+  (`$"Aurum Markets";   (enlist "aurummarkets"));
+  (`$"Autu Securities"; (enlist "autusecurities"));
+  (`$"BAB Markets";     (enlist "babmarkets"));
+  (`$"Big Global Markets"; (enlist "bigglobalmarkets"));
+  (`$"Blue Guardian";   (enlist "blueguardian"));
+  (`$"Bulge Group";     (enlist "bulgegroup"));
+  (`$"CFI Financial";   (enlist "cfi"));
+  (`$"CG Trade";        (enlist "cgtrade"));
+  (`$"CMG Australia";   (enlist "cmgaustralia"));
+  (`$"Decode Global";   (enlist "decodeglobal"));
+  (`$"Dominion Markets"; (enlist "dominionmarkets"));
+  (`$"E8 Markets";      (enlist "e8markets"));
+  (`$"Easy Trading Online"; (enlist "easytradingonline"));
+  (`EtoMarkets;         (enlist "etomarkets"));
+  (`Exbina;             (enlist "exbina"));
+  (`$"FIBO Group";      (enlist "fibo"));
+  (`ForexIMF;           (enlist "foreximf"));
+  (`Fintokei;           (enlist "fintokei"));
+  (`$"First Prudential Markets"; (enlist "firstprudential"));
+  (`$"Fot Markets";     (enlist "fotmarkets"));
+  (`FundedNext;         (enlist "fundednext"));
+  (`$"Funded Trading Plus"; (enlist "fundedtradingplus"));
+  (`$"Gerchik & Co";    (enlist "gerchik"));
+  (`GetLeveraged;       (enlist "getleveraged"));
+  (`$"Ginzo Network";   (enlist "ginzonetwork"));
+  (`GoatFunded;         (enlist "goatfunded"));
+  (`$"Golden River Holding"; (enlist "goldenriver"));
+  (`$"Grand Capital";   (enlist "grandcapital"));
+  (`$"INGOT Brokers";   (enlist "ingot"));
+  (`Investizo;          (enlist "investizo"));
+  (`$"JDR Securities";  (enlist "jdrsecurities"));
+  (`$"JM Financial";    (enlist "jmfinancial"));
+  (`$"KCM Trade";       (enlist "kcmtrade"));
+  (`$"Kama Capital";    (enlist "kamacapital"));
+  (`$"Karios Markets";  (enlist "kariosmarkets"));
+  (`Libertex;           (enlist "libertex"));
+  (`$"Lotas Capital";   (enlist "lotascapital"));
+  (`MarketsVox;         (enlist "marketsvox"));
+  (`MetaQuotes;         (enlist "metaquotes"));
+  (`$"Ming Tak International"; (enlist "mingtak"));
+  (`Monaxa;             (enlist "monaxa"));
+  (`NMarkets;           (enlist "nmarkets"));
+  (`$"Neuron Markets";  (enlist "neuronmarkets"));
+  (`$"New Era Capital Markets"; (enlist "newera"));
+  (`NextTrade;          (enlist "nexttrade"));
+  (`NordFX;             ("nord fx";"nordfx"));
+  (`OEXN;               (enlist "oexn"));
+  (`$"Pusula Yatirim";  (enlist "pusulayatirim"));
+  (`$"Performance Ronnaru"; (enlist "performanceronnaru"));
+  (`$"Phillip Nova";    (enlist "phillipnova"));
+  (`PureMGlobal;        (enlist "puremglobal"));
+  (`$"RKX Financial";   (enlist "rkxfinancial"));
+  (`$"Rallyville Markets"; (enlist "rallyvillemarkets"));
+  (`$"Scandinavian Capital"; (enlist "scandinaviancapital"));
+  (`$"StarBridge Capital"; (enlist "starbridgecapital"));
+  (`$"Strathos Capital"; (enlist "strathoscapital"));
+  (`Strifor;            (enlist "strifor"));
+  (`SuperFin;           (enlist "superfin"));
+  (`T4Trade;            (enlist "t4trade"));
+  (`TopFX;              (enlist "topfx"));
+  (`ThePropTrade;       (enlist "theproptrade"));
+  (`$"Trade Nation";    (enlist "tradenation"));
+  (`$"Trade24/7";       (enlist "tradetwentyfour7"));
+  (`Tradehall;          (enlist "tradehall"));
+  (`$"Traders Trust";   (enlist "traders trust"));
+  (`TradersWay;         (enlist "tradersway"));
+  (`Trive;              (enlist "triveeurope"));
+  (`$"UEXO Global";     (enlist "uexoglobal"));
+  (`Valutrade;          (enlist "valutrade"));
+  (`$"WCG Group";       (enlist "wcggroup"));
+  (`$"WM Markets";      (enlist "wmmarkets"));
+  (`$"XS.com";          (enlist "xsfintech"));
+  (`$"XWealth Ventures"; (enlist "xwealthventures"));
+  (`$"Zero Markets";    (enlist "zeromarkets"));
+  (`ePlanet;            (enlist "eplanet"));
+  (`tastyfx;            (enlist "tastyfx"));
+  (`AXPM;               (enlist "axpm"));
+  (`BCR;                (enlist "bcr"));
+  (`$"JFD Group";       (enlist "jfd"));
+  (`$"NCE Securities";  (enlist "nce"));
+  (`PFD;                (enlist "pfd"));
+  (`Rico;               (enlist "rico"));
+  (`Vanto;              (enlist "vanto"));
+  (`Vebson;             (enlist "vebson"));
+  (`Ava;                (enlist "ava"));
+  (`Maxco;              (enlist "maxco"));
+  (`Treten;             (enlist "treten"));
+  (`Levels;             (enlist "levels"));
+  (`FXTF;               (enlist "fxtf"));
+  (`ADSS;               (enlist "adss"));
+  (`$"XS.com";          (enlist "xs"));
+  (`IG;                 (enlist "ig")));
+
+//@func  | .brk.broker.tagRawCode
+//@param  | code | symbol | sig_mql.broker / sig_myfxbook.broker's raw value (or null)
+//@desc
+// Structured-code counterpart to .brk.broker.tagName - see .brk.broker.
+// rawPatterns. myfxbook's bare "IC" shorthand is handled as an exact
+// special case (a loose "*ic*" substring would wrongly swallow "ICE
+// Markets"/"ICM Capital", which DO appear in the real data - see
+// rawPatterns' header). Null in -> `UNKNOWN, same as an unrecognised code.
+//@desc
+.brk.broker.tagRawCode:{[code]
+  if[null code; :`UNKNOWN];
+  s:lower string code;
+  if[s~"ic"; :`$"IC Markets"];
+  // rawPatterns' entries are bare substrings ("icmarkets", not
+  // "*icmarkets*") for readability - `like` needs the wildcards, so wrap
+  // them here rather than in the (much larger, easier-to-scan) table.
+  hits:{[s;e] $[any s like/: "*",/:(e 1),\:"*"; e 0; `]}[s] each .brk.broker.rawPatterns;
+  idx:where not null hits;
+  $[0=count idx; `UNKNOWN; hits first idx]};
+
 //@func  | .brk.broker.tag
-//@param  | sig | table | `sig`-shaped (signalId, name, ...)
+//@param  | sig | table | `sig`-shaped (signalId, name, ...), optionally with a `rawBroker` column
 //@return | table | signalId, brokerTag
 //@desc
-// Broker canonical per provider, parsed from sig.name.
+// Broker canonical per provider: the STRUCTURED `rawBroker` code (see
+// .brk.broker.tagRawCode) if `sig` carries one and it resolves, else
+// parsed from sig.name (.brk.broker.tagName), else `UNKNOWN. `rawBroker`
+// is optional - a `sig` without that column (the legacy single-platform
+// default) falls straight to name-parsing exactly as before this existed.
 //@desc
 .brk.broker.tag:{[sig]
-  select signalId, brokerTag:.brk.broker.tagName each name from sig};
+  rb:$[`rawBroker in cols sig; sig`rawBroker; count[sig]#`];
+  // resolve each DISTINCT raw code once (hundreds, not one per roster row -
+  // the roster is ~19k rows and this runs several times per suite call),
+  // and only name-parse the rows the code left `UNKNOWN.
+  ur:distinct rb;
+  fromCode:`symbol$(ur!.brk.broker.tagRawCode each ur) rb;
+  i:where fromCode=`UNKNOWN;
+  if[count i; fromCode[i]:.brk.broker.tagName each (sig`name) i];
+  ([] signalId:sig`signalId; brokerTag:fromCode)};
 
 //@func  | .brk.broker.priv.join
 //@desc
@@ -770,6 +1297,27 @@
 //@desc
 .brk.broker.priv.join:{[t;sig]
   update brokerTag:`UNKNOWN^brokerTag from (0!t) lj `signalId xkey .brk.broker.tag sig};
+
+//@func  | .brk.broker.filterTrades
+//@param  | trades | table  | raw .brk.src.trade-shaped rows (kind column intact)
+//@param  | sig    | table  | `sig`-shaped (signalId, name, ...)
+//@param  | tag    | symbol | one of .brk.broker.roster's brokerTag values (or `UNKNOWN);
+//                             empty symbol ` = no filter, return trades unchanged
+//@desc
+// Restricts a raw trade window down to just the providers tagged with one
+// broker (see .brk.broker.tag) - the building block for a per-broker view
+// of anything downstream that takes a raw trades table, e.g. .brk.rev.
+// daily/.dailyByInstrument/.dailyRouted/.dailyIdeal. Takes the RAW window
+// (not .brk.executed'd yet) since every .brk.rev.*/.brk.book.* function
+// calls .brk.executed itself. Param deliberately NOT named brokerTag - a
+// qSQL clause below references the brokerTag COLUMN, and a same-named
+// lambda parameter would shadow it (the parameter wins over the column),
+// silently turning `where brokerTag=brokerTag` into an always-true no-op.
+//@desc
+.brk.broker.filterTrades:{[trades;sig;tag]
+  if[tag=`; :trades];
+  ids:exec signalId from .brk.broker.tag sig where brokerTag=tag;
+  select from trades where signalId in ids};
 
 //@func  | .brk.broker.roster
 //@param  | sig | table
@@ -1116,5 +1664,1313 @@
     by clusterId from clients;
   clusterSummary:`nProviders xdesc update label:labels clusterId from clusterSummary;
   (`clients`clusters)!(clients;clusterSummary)};
+
+//--------------------------------------------------------------------
+// Explicit trader segmentation (.brk.segment.*)
+//--------------------------------------------------------------------
+// .brk.cluster.run answers "which behavioural archetypes exist" via
+// unsupervised k-means over 8 blended, z-scored features - useful, but
+// nobody on a risk desk asks "show me cluster 3", they ask "show me the
+// high-frequency, large-size Asian-session accounts". .brk.segment.*
+// answers THAT question instead: 4 independent, named, human-readable
+// axes (not a blend), each a risk desk can reason about and filter on
+// directly:
+//   activityTier - total trade COUNT this window (how much engagement,
+//                  in absolute terms)
+//   sizeTier     - average lots PER TRADE (how big a footprint each trade
+//                  leaves - independent of how often they trade)
+//   freqTier     - trades/day, i.e. PACE (an account can be high-activity
+//                  (many trades, long history) but low-frequency (spread
+//                  thin over a long window), or the reverse - few trades
+//                  so far but firing very fast; activityTier and freqTier
+//                  deliberately do not have to agree)
+//   sessionTier  - dominant 8h-UTC-block session, straight off
+//                  .brk.cluster.features - categorical, not a tier
+// The 3 numeric tiers are quartile cuts of THIS WINDOW's own population
+// (.brk.pctile), not fixed thresholds - what counts as "high frequency"
+// shifts as the book grows, and a hardcoded cutoff would silently stop
+// meaning what it used to.
+
+//@func  | .brk.segment.priv.tier
+//@param  | x | float vector | the column to bucket (this window's own population)
+//@desc
+// Quartile-tiers x into Low/Medium/High/VeryHigh off ITS OWN p25/p50/p75
+// (nulls -> `Unknown, never silently dropped into a real bucket).
+//@desc
+.brk.segment.priv.tier:{[x]
+  v:x where not null x;
+  if[0=count v; :count[x]#`Unknown];
+  p25:.brk.pctile[0.25;v]; p50:.brk.pctile[0.5;v]; p75:.brk.pctile[0.75;v];
+  `Low`Medium`High`VeryHigh (x>p75)+(x>p50)+(x>p25)};
+
+//@func  | .brk.segment.classify
+//@param  | trades | table
+//@param  | equity | table
+//@desc
+// One row per signal: .brk.cluster.features' size/duration/session mix,
+// tradesPerDay (from .brk.perf.bySignal, not part of .cluster.features),
+// desk economics (.brk.rev.bySignal) and toxicity (.brk.tox.score) joined
+// on, then the 4 segmentation columns above computed on top - so every
+// grouping can be read next to what it's actually worth/costing the desk,
+// not just a headcount.
+//@desc
+.brk.segment.classify:{[trades;equity]
+  f:.brk.cluster.features trades;
+  perf:`signalId xkey select signalId,tradesPerDay from .brk.perf.bySignal trades;
+  rev:`signalId xkey select signalId,clientNetProfit,totalRev from .brk.rev.bySignal trades;
+  tox:`signalId xkey select signalId,toxScore,bucket from .brk.tox.score[trades;equity];
+  f:0!((0!f) lj perf) lj rev;
+  f:0!f lj tox;
+  f:update tradesPerDay:0f^tradesPerDay, clientNetProfit:0f^clientNetProfit,
+      totalRev:0f^totalRev, toxScore:0f^toxScore, bucket:`LOW^bucket from f;
+  update
+    activityTier:.brk.segment.priv.tier nTrades,
+    sizeTier:.brk.segment.priv.tier avgLots,
+    freqTier:.brk.segment.priv.tier tradesPerDay,
+    sessionTier:dominantSession
+  from f};
+
+//@func  | .brk.segment.summary
+//@param  | classified | table  | .brk.segment.classify's output
+//@param  | dim        | symbol | `activityTier`sizeTier`freqTier`sessionTier
+//@desc
+// One row per bucket of the chosen dimension: population, trading stats,
+// and desk economics - "42 accounts, 1.2M lots, $340k desk revenue, avg
+// toxicity 0.31", not just a headcount. `dim` is spliced in already-
+// resolved (see [[q_kdb_gotchas]] on functional-select where-phrases) -
+// this is the group-by-existing-column idiom, not a where-phrase, so
+// there's no local-variable-shadowing hazard here, but the habit of
+// resolving a local to a concrete value before handing it to `?` is kept
+// anyway.
+//@desc
+.brk.segment.summary:{[classified;dim]
+  r:0!?[classified;();(enlist dim)!enlist dim;
+    `nProviders`nTrades`totalLots`avgLots`avgHoldMin`tradesPerDay`winRatePct`clientNetProfit`totalRev`toxScore!
+      ((count;`i);(sum;`nTrades);(sum;`totalLots);(avg;`avgLots);(avg;`avgHoldMin);(avg;`tradesPerDay);
+       (avg;`winRatePct);(sum;`clientNetProfit);(sum;`totalRev);(avg;`toxScore))];
+  `nProviders xdesc r};
+
+//--------------------------------------------------------------------
+// Per-currency / per-symbol analysis (.brk.ccy.*)
+//--------------------------------------------------------------------
+// Every other page in this file slices by ACCOUNT (a signal provider) or
+// by BROKER (.brk.broker.tag). This is the missing third axis: pick ONE
+// symbol (EURUSD, XAUUSD, ...) and see how it trades across every account
+// and every underlying brokerage at once - behavioural mix (hold time,
+// size), who trades it (brokerage breakdown), and how much of the window
+// it's actually been active in (daily trend, first/last seen).
+
+//@func  | .brk.ccy.symbols
+//@param  | trades | table | raw `trade` rows
+//@desc
+// One row per traded symbol this window - the dropdown's own population,
+// sorted by activity (nTrades desc) so the most-traded pairs sort first.
+//@desc
+.brk.ccy.symbols:{[trades]
+  t:.brk.executed trades;
+  if[not count t;:([] symbol:`symbol$(); nTrades:`long$(); nProviders:`long$(); totalLots:`float$())];
+  `nTrades xdesc 0!select nTrades:count i, nProviders:count distinct signalId, totalLots:sum volume
+    by symbol from t};
+
+//@func  | .brk.ccy.priv.holdBucket
+//@param  | m | float | hold time in minutes
+//@desc
+// Named hold-time band - the same <=5min scalp line .brk.cfg`scalpMaxHoldMin
+// uses elsewhere, extended to a full spread of bands for a histogram.
+//@desc
+.brk.ccy.priv.holdBucket:{[m]
+  $[null m;`Unknown; m<=5;`$"<=5m"; m<=30;`$"5-30m"; m<=120;`$"30m-2h"; m<=1440;`$"2-24h"; `$">24h"]};
+
+//@func  | .brk.ccy.priv.sizeBucket
+//@param  | lots | float | trade volume in lots
+//@desc
+// Named lot-size band using real FX trading vocabulary (a "standard lot"
+// is 100k units of base currency, "mini" 10k, "micro" 1k) rather than an
+// abstract quartile (contrast .brk.segment.priv.tier) - a lot size already
+// means something concrete to a trader or broker, no need to relativise it.
+//@desc
+.brk.ccy.priv.sizeBucket:{[lots]
+  $[null lots;`Unknown; lots<0.1;`Micro; lots<1;`Mini; lots<5;`Standard; lots<20;`Large; `Whale]};
+
+//@func  | .brk.ccy.profile
+//@param  | trades | table  | raw `trade` rows
+//@param  | ccy    | symbol | e.g. `EURUSD - NOT named `symbol` (would
+//                             shadow the `symbol` COLUMN referenced in
+//                             this function's own `where symbol=ccy`,
+//                             see [[q_kdb_gotchas]]) and NOT named `sym`
+//                             EITHER: `sym` is kdb+'s own reserved global
+//                             for a partitioned HDB's on-disk symbol
+//                             enumeration domain - a local parameter of
+//                             that exact name shadows it, and every
+//                             `symbol=ccy` comparison below then fails
+//                             trying to resolve the (enumerated) `symbol`
+//                             column against the wrong, shadowed `sym` -
+//                             a distinct trap from the ordinary shadowing
+//                             one above, and specific to partitioned data.
+//@desc
+// One consolidated profile for a single symbol, across every account and
+// broker that traded it this window:
+//   headline   - nProviders/nTrades/totalLots/avg&medLots/avg&medHoldMin/
+//                winRatePct/profitFactor/expectancy/clientNetProfit/
+//                bBookPnl/commissionRev/swapRev/totalRev/revPerLot/
+//                buyPct (directional bias)/firstDate/lastDate/spanDays
+//                (spanDays = how much of the window this symbol actually
+//                HAS data for - "duration available", not the requested
+//                window length)
+//   holdDist   - named hold-time bands: nTrades/pct/totalLots per band
+//   sizeDist   - named lot-size bands: nTrades/pct/totalLots per band
+//   sessionMix - Asian/London/NewYork % of this symbol's OWN trade count
+//   daily      - nTrades/totalLots/netProfit per calendar date - when
+//                this symbol was actually active, not just that it was
+//                at some point in the window
+//@desc
+.brk.ccy.profile:{[trades;ccy]
+  t:.brk.executed trades;
+  t:select from t where symbol=ccy;
+  if[not count t; :`headline`holdDist`sizeDist`sessionMix`daily!(
+    1#([] symbol:enlist ccy; nProviders:0; nTrades:0; totalLots:0f; avgLots:0n; medLots:0n;
+        avgHoldMin:0n; medHoldMin:0n; winRatePct:0n; profitFactor:0n; expectancy:0n;
+        clientNetProfit:0f; bBookPnl:0f; commissionRev:0f; swapRev:0f; totalRev:0f;
+        revPerLot:0n; buyPct:0n; firstDate:0Nd; lastDate:0Nd; spanDays:0);
+    ([] band:`$(); nTrades:`long$(); pct:`float$(); totalLots:`float$());
+    ([] band:`$(); nTrades:`long$(); pct:`float$(); totalLots:`float$());
+    ([] session:`$(); nTrades:`long$(); pct:`float$());
+    ([] date:`date$(); nTrades:`long$(); totalLots:`float$(); netProfit:`float$()))];
+  t:update holdMin:.brk.holdMin t from t;
+  n:count t;
+
+  h:select nProviders:count distinct signalId, nTrades:count i, totalLots:sum volume,
+      avgLots:avg volume, medLots:.brk.pctile[0.5;volume],
+      avgHoldMin:avg holdMin, medHoldMin:.brk.pctile[0.5;holdMin],
+      winRatePct:100*(sum profit>0)%count i,
+      grossWin:sum profit*profit>0, grossLoss:sum profit*profit<0,
+      clientNetProfit:sum profit, bBookPnl:neg sum profit,
+      commissionRev:neg sum commission, swapRev:neg sum swap,
+      buyPct:100*(sum action=`buy)%count i,
+      firstDate:`date$min openTime, lastDate:`date$max closeTime
+    from t;
+  h:update profitFactor:?[grossLoss<0; grossWin%abs grossLoss; 0n],
+      expectancy:clientNetProfit%nTrades,
+      totalRev:bBookPnl+commissionRev+swapRev,
+      spanDays:1+`long$(lastDate-firstDate)
+    from h;
+  h:update revPerLot:?[totalLots>0; totalRev%totalLots; 0n] from h;
+  h:0!update symbol:ccy from h;
+
+  hd:update band:.brk.ccy.priv.holdBucket each holdMin from t;
+  holdDist:0!select nTrades:count i, totalLots:sum volume by band from hd;
+  holdDist:0!update pct:100*nTrades%n from holdDist;
+
+  sd:update band:.brk.ccy.priv.sizeBucket each volume from t;
+  sizeDist:0!select nTrades:count i, totalLots:sum volume by band from sd;
+  sizeDist:0!update pct:100*nTrades%n from sizeDist;
+
+  ts:update hr:(`time$openTime) div 3600000 from t;
+  ts:update session:?[hr<8;`Asian;?[hr<16;`London;`NewYork]] from ts;
+  sessionMix:0!select nTrades:count i by session from ts;
+  sessionMix:0!update pct:100*nTrades%n from sessionMix;
+
+  daily:`date xasc 0!select nTrades:count i, totalLots:sum volume, netProfit:sum profit by date from t;
+
+  `headline`holdDist`sizeDist`sessionMix`daily!(h;holdDist;sizeDist;sessionMix;daily)};
+
+//@func  | .brk.ccy.brokerBreakdown
+//@param  | trades | table
+//@param  | sig    | table
+//@param  | ccy    | symbol | see .brk.ccy.profile's header - not `symbol`
+//                             (shadows the column) or `sym` (kdb+'s own
+//                             reserved partitioned-HDB enum-domain name)
+//@desc
+// Which underlying brokerages trade this symbol, and how much of the
+// symbol's economics comes from each - .brk.broker.tag joined onto just
+// this symbol's executed trades (contrast .brk.broker.pnl, which does the
+// same join over the WHOLE book, every symbol at once).
+//@desc
+.brk.ccy.brokerBreakdown:{[trades;sig;ccy]
+  t:.brk.executed trades;
+  t:select from t where symbol=ccy;
+  if[not count t;:([] brokerTag:`symbol$(); nProviders:`long$(); nTrades:`long$(); totalLots:`float$();
+    clientNetProfit:`float$(); bBookPnl:`float$(); commissionRev:`float$(); swapRev:`float$(); totalRev:`float$())];
+  bt:update brokerTag:`UNKNOWN^brokerTag from (0!t) lj `signalId xkey .brk.broker.tag sig;
+  r:0!select nProviders:count distinct signalId, nTrades:count i, totalLots:sum volume,
+      clientNetProfit:sum profit, bBookPnl:neg sum profit,
+      commissionRev:neg sum commission, swapRev:neg sum swap
+    by brokerTag from bt;
+  `totalRev xdesc update totalRev:bBookPnl+commissionRev+swapRev from r};
+
+//--------------------------------------------------------------------
+// Speculative Sentiment Index (.brk.ssi.*)
+//--------------------------------------------------------------------
+// A real SSI (FXCM/myfxbook-style) is computed from a LIVE snapshot of
+// currently-open positions - how much long vs short exposure is open
+// RIGHT NOW. This archive doesn't have that: it's a trade-HISTORY
+// record, not a live position feed - checked directly, every real
+// buy/sell row already carries a closeTime; only `balance ledger rows
+// (deposit/withdrawal) and a handful of malformed blank-action rows
+// ever have a null closeTime, so "null closeTime" is NOT a usable
+// "still open" flag here. The honest proxy computed below instead:
+// recent position-OPENING direction - of everything opened in the
+// window, what share was long vs short, by VOLUME (the standard SSI
+// convention - a 100-lot position moves the number more than a 0.01-lot
+// one does) and by trade count side by side, so both are visible rather
+// than silently picking one. Not a live snapshot; a recent-flow proxy -
+// the frontend says so.
+
+//@func  | .brk.ssi.bySymbol
+//@param | trades  | table
+//@param | symbols | symbol vector | which symbols to include, in the
+//                                   order results should come back in
+//                                   (e.g. the top N from .brk.ccy.symbols)
+//@desc
+// One row per requested symbol, in the given order: buy/sell split by
+// volume and by trade count, plus the raw lots/counts behind each %.
+// A requested symbol with zero buy/sell activity in the window still
+// gets a row (all zeros/nulls), so the caller's symbol list and the
+// result list always line up 1:1.
+//@desc
+.brk.ssi.bySymbol:{[trades;symbols]
+  ord:([] symbol:symbols; ord:til count symbols);
+  t:.brk.executed trades;
+  t:select from t where action in `buy`sell, symbol in symbols;
+  r:0!select nTrades:count i, totalLots:sum volume, nProviders:count distinct signalId,
+      buyLots:sum volume*action=`buy, sellLots:sum volume*action=`sell,
+      buyN:sum action=`buy, sellN:sum action=`sell
+    by symbol from t;
+  full:ord lj `symbol xkey r;
+  full:update nTrades:0^nTrades, totalLots:0^totalLots, nProviders:0^nProviders,
+      buyLots:0^buyLots, sellLots:0^sellLots, buyN:0^buyN, sellN:0^sellN
+    from full;
+  full:update buyPctVol:?[totalLots>0; 100*buyLots%totalLots; 0n],
+      sellPctVol:?[totalLots>0; 100*sellLots%totalLots; 0n],
+      buyPctCount:?[nTrades>0; 100*buyN%nTrades; 0n],
+      sellPctCount:?[nTrades>0; 100*sellN%nTrades; 0n]
+    from full;
+  `ord xasc full};
+
+//@func  | .brk.ssi.byBroker
+//@param | trades | table
+//@param | sig    | table
+//@param | ccy    | symbol | NOT named `symbol`/`sym` - see .brk.ccy.profile's
+//                            header for both reasons why
+//@desc
+// One symbol's buy/sell split broken out by underlying brokerage
+// (.brk.broker.tag) instead of pooled across all of them - the
+// per-broker sentiment view (mirrors .brk.ccy.brokerBreakdown's join
+// pattern, just against buy/sell shares instead of revenue).
+//@desc
+.brk.ssi.byBroker:{[trades;sig;ccy]
+  t:.brk.executed trades;
+  t:select from t where action in `buy`sell, symbol=ccy;
+  if[not count t;:([] brokerTag:`symbol$(); nTrades:`long$(); totalLots:`float$();
+    nProviders:`long$(); buyPctVol:`float$(); sellPctVol:`float$();
+    buyPctCount:`float$(); sellPctCount:`float$())];
+  bt:update brokerTag:`UNKNOWN^brokerTag from (0!t) lj `signalId xkey .brk.broker.tag sig;
+  r:0!select nTrades:count i, totalLots:sum volume, nProviders:count distinct signalId,
+      buyLots:sum volume*action=`buy, sellLots:sum volume*action=`sell,
+      buyN:sum action=`buy, sellN:sum action=`sell
+    by brokerTag from bt;
+  r:update buyPctVol:?[totalLots>0; 100*buyLots%totalLots; 0n],
+      sellPctVol:?[totalLots>0; 100*sellLots%totalLots; 0n],
+      buyPctCount:?[nTrades>0; 100*buyN%nTrades; 0n],
+      sellPctCount:?[nTrades>0; 100*sellN%nTrades; 0n]
+    from r;
+  `nTrades xdesc r};
+
+//--------------------------------------------------------------------
+// Predicted Risk Score - cold-start ML classifier (.brk.ml.*)
+//--------------------------------------------------------------------
+// Productionizes the classifier prototyped in openq-notebook/Untitled.ipynb:
+// given only a provider's first `earlyDays` of trading, predict the
+// probability their behaviour eventually crosses .brk.tox.score's HIGH/
+// EXTREME bucket - a genuine walk-forward, out-of-time-validated leading
+// indicator, not a restatement of the deterministic score. The model
+// (logistic regression on standardized features, trained offline against
+// retail_hdb - see .brk.ml.trainingDataset and brokertech_dashboard.md
+// for the validation methodology/numbers) is reimplemented here as a
+// plain weighted sum + sigmoid, so live scoring needs no python process.
+
+//@func  | .brk.ml.priv.slope
+//@param | v | float list | a signal's netPnl, already ordered by openTime
+//@desc
+// OLS slope of the CUMULATIVE sum of v against trade index (0,1,2,...) -
+// is this account's running P&L trending up or down over its own early
+// trades. 0 for fewer than 2 points.
+//@desc
+.brk.ml.priv.slope:{[v]
+  c:sums v; n:count c;
+  if[n<2; :0f];
+  xi:til n; xm:avg xi; ym:avg c; d:xi-xm; s:sum d*d;
+  $[s=0; 0f; (sum d*c-ym)%s]};
+
+//@func  | .brk.ml.priv.windowFeatures
+//@param | e | table | executed trade rows (any window - early or full)
+//@desc
+// One row per signalId: the same raw ingredients .brk.tox.score computes
+// (scalp/martingale/one-sided/burst shares) plus size/duration/trend
+// stats, scoped to whatever slice of trades is passed in. Shared by the
+// offline training-set builder and the live scorer, so a live score is
+// always computed the exact same way the model was trained.
+//@desc
+.brk.ml.priv.windowFeatures:{[e]
+  if[not count e; :([] signalId:`long$(); nTrades:`long$(); winRatePct:`float$();
+    avgPnl:`float$(); pnlStd:`float$(); avgLots:`float$(); lotsStd:`float$();
+    avgHoldMin:`float$(); medHoldMin:`float$(); sub5MinPct:`float$(); buyShare:`float$();
+    oneSidedRaw:`float$(); nSymbols:`long$(); tradesPerDay:`float$();
+    martingaleRaw:`float$(); burstRaw:`float$(); cumPnlSlope:`float$())];
+  e:update netPnl:profit+(0^commission)+0^swap, holdMin:.brk.holdMin e from e;
+  ord:`signalId`openTime xasc e;
+  ord:update pv:prev volume, pp:prev profit, gapMin:(`long$(openTime-prev openTime))%6e10 by signalId from ord;
+  mg0:update vr:volume%pv, lb:pp<0 from select from ord where pv>0;
+  mg:select afterLoss:avg vr where lb, afterWin:avg vr where not lb by signalId from mg0;
+  mg:update afterLoss:0^afterLoss, afterWin:1^afterWin from mg;
+  mg:update martingaleRaw:.brk.clamp[(afterLoss-afterWin)%.brk.cfg`mgScale;0f;1f] from mg;
+  bu:select burstRaw:(sum (gapMin>=0) and gapMin<.brk.cfg`burstGapMin)%count i by signalId from ord;
+  g:select netPnl by signalId from ord;
+  g:update cumPnlSlope:.brk.ml.priv.slope each netPnl from g;
+  r:select nTrades:count i,
+      winRatePct:100*(sum profit>0)%count i,
+      avgPnl:avg netPnl, pnlStd:dev netPnl,
+      avgLots:avg volume, lotsStd:dev volume,
+      avgHoldMin:avg holdMin, medHoldMin:.brk.pctile[0.5;holdMin],
+      sub5MinPct:100*(sum holdMin<=.brk.cfg`scalpMaxHoldMin)%count i,
+      buyShare:(sum action=`buy)%count i,
+      nSymbols:count distinct symbol,
+      spanDays:0.001+(`long$(max[openTime]-min openTime))%864e11
+    by signalId from e;
+  r:update oneSidedRaw:.brk.clamp[abs (2*buyShare)-1;0f;1f], tradesPerDay:nTrades%spanDays from r;
+  r:0!r;
+  r:r lj `signalId xkey select signalId,martingaleRaw from mg;
+  r:r lj `signalId xkey select signalId,burstRaw from bu;
+  r:r lj `signalId xkey 0!select signalId,cumPnlSlope from g;
+  update martingaleRaw:0^martingaleRaw, burstRaw:0^burstRaw, cumPnlSlope:0^cumPnlSlope,
+      pnlStd:0^pnlStd, lotsStd:0^lotsStd
+    from r};
+
+//@func  | .brk.ml.trainingDataset
+//@param | sDate      | date  | pull window start
+//@param | eDate      | date  | pull window end
+//@param | cohortEnd  | timestamp | only providers whose TRUE first trade is before this
+//@param | earlyDays  | long  | length of the cold-start feature window
+//@param | labelDays  | long  | length of the outcome window right after it
+//@param | minEarly   | long  | min trades in the early window to trust the features
+//@param | minLabel   | long  | min trades in the label window to trust the outcome
+//@desc
+// One row per eligible signal: cold-start features from their first
+// `earlyDays` of trading, the deterministic .brk.tox.score computed on
+// that SAME early slice (`earlyToxScore`/`earlyBucket` - what the rule
+// itself would already say at that point), and the ground-truth outcome -
+// .brk.tox.score computed on the following `labelDays` (`futureToxScore`/
+// `futureBucket`/`label`). `.brk.src.firstTradeDates` (not .brk.src.trade)
+// finds each signal's true first trade so an account merely resuming
+// activity inside [sDate;eDate] is never mistaken for a brand-new one.
+// This is the offline table pulled into python to fit/validate the model
+// - not called by the live dashboard.
+//@desc
+.brk.ml.trainingDataset:{[sDate;eDate;cohortEnd;earlyDays;labelDays;minEarly;minLabel]
+  ft:select from .brk.src.firstTradeDates[sDate;eDate] where firstTrade<cohortEnd;
+  ids:exec signalId from ft;
+  ftk:`signalId xkey ft;
+  trades:select from .brk.src.trade[sDate;eDate] where signalId in ids;
+  equity:select from .brk.src.equity[sDate;eDate] where signalId in ids;
+  t:.brk.executed trades;
+  t:t lj ftk;
+  t:update earlyEnd:firstTrade+earlyDays*1D, labelEnd:firstTrade+(earlyDays+labelDays)*1D from t;
+  eqj:equity lj ftk;
+  eqj:update earlyEnd:firstTrade+earlyDays*1D, labelEnd:firstTrade+(earlyDays+labelDays)*1D from eqj;
+  early:select from t where openTime within (firstTrade;earlyEnd-1);
+  late:select from t where openTime within (earlyEnd;labelEnd-1);
+  earlyEq:select from eqj where ts within (firstTrade;earlyEnd-1);
+  lateEq:select from eqj where ts within (earlyEnd;labelEnd-1);
+  ef:.brk.ml.priv.windowFeatures early;
+  ef:select from ef where nTrades>=minEarly;
+  earlyTox:select signalId,earlyToxScore:toxScore,earlyBucket:bucket from .brk.tox.score[early;earlyEq];
+  lateTox:.brk.tox.score[late;lateEq];
+  lateTox:select signalId,labelNTrades:nTrades,futureToxScore:toxScore,futureBucket:bucket
+    from lateTox where nTrades>=minLabel;
+  d:ef lj `signalId xkey earlyTox;
+  d:d lj `signalId xkey lateTox;
+  d:d lj ftk;
+  d:select from d where not null futureBucket;
+  // "high-risk" = crosses .brk.cfg's own toxMed cut (MEDIUM/HIGH/EXTREME) -
+  // the rule's OWN definition of "worth a risk desk's attention", not an
+  // arbitrary quantile. HIGH/EXTREME alone is real but too rare in this
+  // book (~0.3% of accounts) for a meaningful held-out evaluation; MEDIUM+
+  // runs close to 7% and is still exactly what the rule itself considers
+  // elevated risk - see brokertech_dashboard.md for the base-rate check
+  // that led to this choice.
+  update label:`long$futureBucket in `MEDIUM`HIGH`EXTREME from d};
+
+//@func | .brk.ml.priv.MODEL
+//@desc
+// Trained logistic-regression weights on z-scored features - `mean`/`std`
+// standardize a raw feature, `coef` (fit on the standardized value) then
+// doubles directly as a feature-importance ranking. See .brk.ml.importance
+// and brokertech_dashboard.md for the real training run this came from.
+//@desc
+// Trained 2026-09-14 on 811 accounts (retail_hdb, first-trade cohorts
+// 2021-09-03..2025-05-30, earlyDays=30, labelDays=150) - logistic
+// regression, class_weight=balanced, standardized features. See
+// brokertech_dashboard.md for the full walk-forward validation run this
+// came from (train_risk_classifier.py in openq-notebook/).
+.brk.ml.priv.MODEL:`intercept`coef`mean`std!(-0.677128;`nTrades`winRatePct`avgPnl`pnlStd`avgLots`lotsStd`avgHoldMin`medHoldMin`sub5MinPct`buyShare`oneSidedRaw`nSymbols`tradesPerDay`martingaleRaw`burstRaw`cumPnlSlope!(-0.004169;0.254586;0.434175;0.024642;0.671581;-0.578296;0.669359;-1.309883;0.664757;0.145054;0.471298;-0.271158;0.105814;0.506623;0.356127;0.425870);`nTrades`winRatePct`avgPnl`pnlStd`avgLots`lotsStd`avgHoldMin`medHoldMin`sub5MinPct`buyShare`oneSidedRaw`nSymbols`tradesPerDay`martingaleRaw`burstRaw`cumPnlSlope!(170.871763;67.571271;-176.960144;561.013249;77.531993;71.722689;5015.018461;2603.350185;9.845229;0.522860;0.267158;5.750925;39.500865;0.151901;0.145585;-105.617678);`nTrades`winRatePct`avgPnl`pnlStd`avgLots`lotsStd`avgHoldMin`medHoldMin`sub5MinPct`buyShare`oneSidedRaw`nSymbols`tradesPerDay`martingaleRaw`burstRaw`cumPnlSlope!(406.300977;18.969105;6091.322452;8892.203820;1113.795011;1018.480391;21574.367085;23262.723987;16.691008;0.186798;0.265123;5.805275;669.888288;0.295481;0.180699;4427.319987));
+
+//@func | .brk.ml.priv.WARN_CUT
+//@desc
+// mlProb threshold marking the model's own top-decile risk band in the
+// training data (see brokertech_dashboard.md) - used by .brk.ml.watchlist
+// to flag "the model already has this account in its riskiest 10%, and
+// the rule hasn't caught up yet."
+//@desc
+.brk.ml.priv.WARN_CUT:0.745649;
+
+//@func  | .brk.ml.score
+//@param | feat | table | signalId + the raw feature columns .brk.ml.priv.windowFeatures produces
+//@desc
+// Applies .brk.ml.priv.MODEL natively: z-score each feature, weighted sum,
+// sigmoid. Returns signalId + mlProb (0..1).
+//@desc
+.brk.ml.score:{[feat]
+  m:.brk.ml.priv.MODEL;
+  fs:key m`coef;
+  z:m[`intercept]+sum {[m;feat;f] m[`coef;f]*(feat[f]-m[`mean;f])%m[`std;f]}[m;feat] each fs;
+  ([] signalId:feat`signalId; mlProb:1%1+exp neg z)};
+
+//@func  | .brk.ml.predict
+//@param | trades | table
+//@desc
+// Live cold-start score for every CURRENTLY active provider in `trades`,
+// using the exact same window-feature pipeline training used (just fed
+// the caller's live window instead of a historical early slice). Requires
+// .brk.cfg's alertMinTrades - the same "enough data to trust it" bar the
+// alerting logic already uses - before a signal gets scored at all.
+//@desc
+.brk.ml.predict:{[trades]
+  e:.brk.executed trades;
+  feat:.brk.ml.priv.windowFeatures e;
+  feat:select from feat where nTrades>=.brk.cfg`alertMinTrades;
+  .brk.ml.score feat};
+
+//@func  | .brk.ml.importance
+//@desc
+// Feature-importance panel: .brk.ml.priv.MODEL's coefficients (fit on
+// standardized features, so already directly comparable) ranked by
+// magnitude, with sign (positive = pushes the risk probability up).
+//@desc
+.brk.ml.importance:{[]
+  m:.brk.ml.priv.MODEL;
+  fs:key m`coef;
+  t:([] feature:fs; coef:m[`coef] fs);
+  `absCoef xdesc update absCoef:abs coef from t};
+
+//@func  | .brk.ml.watchlist
+//@param | trades | table
+//@param | equity | table
+//@desc
+// Per provider: predicted risk probability (mlProb) alongside the CURRENT
+// deterministic .brk.tox.score/bucket, plus `aheadOfRule` (mlProb minus
+// the rule's own 0..1 score) and `earlyWarning` (mlProb already at/above
+// .brk.cfg's toxHigh cut while the rule itself still reads LOW/MEDIUM) -
+// the ranked list of accounts the model is catching before the rule does.
+//@desc
+.brk.ml.watchlist:{[trades;equity]
+  ml:.brk.ml.predict trades;
+  tox:select signalId,toxScore,bucket from .brk.tox.score[trades;equity];
+  r:ml lj `signalId xkey tox;
+  r:update toxScore:0^toxScore, bucket:`UNKNOWN^bucket from r;
+  r:update aheadOfRule:mlProb-toxScore,
+      earlyWarning:(mlProb>=.brk.ml.priv.WARN_CUT) and bucket in `LOW`UNKNOWN
+    from r;
+  `earlyWarning`mlProb xdesc 0!r};
+
+//@func | .brk.ml.priv.VALIDATION
+//@desc
+// Headline stats from the offline walk-forward validation: 10 rolling
+// out-of-time folds (train = accounts that started before a chronological
+// cutoff, test = accounts that started after it - cutoff walked forward
+// through 10 quantiles of the cohort's own first-trade dates), each
+// scoring precision@decile vs that fold's own base rate. Real numbers
+// from the 2026-09-14 training run - see brokertech_dashboard.md and
+// openq-notebook/train_risk_classifier.py. Populated after training; not
+// recomputed live.
+//@desc
+.brk.ml.priv.VALIDATION:`nFolds`meanAuc`stdAuc`meanPrecisionAtDecile`stdPrecisionAtDecile`meanBaseRate`lift`nAccounts`gbtAuc`logitAucSameFold`earlyDays`labelDays!
+  (10;0.749298;0.034741;0.218857;0.057535;0.073085;2.994570;811;0.788636;0.722727;30;150);
+
+//@func  | .brk.ml.validation
+//@desc  | The training-time validation summary above, for the UI's stat tiles.
+//@desc
+.brk.ml.validation:{[] .brk.ml.priv.VALIDATION};
+
+//====================================================================
+// .brk.vfdt.* - Adaptive Toxicity Classifier (Predicted Risk Score's
+// second, complementary model): a VFDT / Hoeffding Tree, trained
+// INCREMENTALLY one account at a time in true chronological order
+// (by firstTrade) rather than .brk.ml's single batch fit. Same feature
+// pipeline and cold-start task as .brk.ml (.brk.ml.priv.windowFeatures,
+// same 30-day-early/150-day-label definition, same MEDIUM+ label), so
+// the two models are directly comparable - the point of shipping both
+// isn't "which one wins", it's contrasting a global batch fit against
+// a classifier that never needs a retrain pipeline and could keep
+// learning forever as new accounts arrive.
+//
+// Trained 2026-09-17 on 1203 accounts (retail_hdb, full history,
+// river's HoeffdingTreeClassifier, grace_period=25, delta=0.01,
+// split_criterion=hellinger - see openq-notebook/train_vfdt_classifier.py
+// for why: this label is ~9.6% positive, and the default info-gain
+// criterion never grew past 2 splits / scored ~0.49 AUC (no better than
+// random) at these same settings - Hellinger-distance splitting
+// (Cieslak & Chawla 2008) is the standard fix for exactly this kind of
+// skew and got the tree to 8 splits / ~0.60 AUC. Evaluated
+// PREQUENTIALLY (predict-then-learn on every account, in order - the
+// only honest way to score a streaming model, since a real deployment
+// never gets to peek at a shuffled test fold): 87.7% running accuracy,
+// 0.60 running AUC, both still climbing at the end of the stream (see
+// .brk.vfdt.curve) - real learning, not yet converged. Deliberately
+// below .brk.ml's batch AUC of 0.75: a greedy top-down tree finds one
+// threshold at a time and never revisits it, while the logistic
+// regression combines all 16 globally-standardized features' smooth
+// contributions at once - an honest, expected gap between the two
+// paradigms, not a bug in either.
+//====================================================================
+.brk.info.vfdt.loaded:0b;
+
+//@func | .brk.vfdt.priv.classify1
+//@param | feat | dict | one row of .brk.ml.priv.windowFeatures's output
+//@desc
+// AUTO-GENERATED from the fitted HoeffdingTreeClassifier - a direct
+// translation of its splits/leaves into nested $[...]. Do not hand-edit;
+// retrain via train_vfdt_classifier.py and paste the regenerated body in.
+// Returns this leaf's P(eventually MEDIUM+ toxic).
+//@desc
+.brk.vfdt.priv.classify1:{[feat]
+  $[(feat`lotsStd) <= 48.863264;
+    $[(feat`sub5MinPct) <= 36.363636;
+      $[(feat`sub5MinPct) <= 15.856236;
+        $[(feat`avgHoldMin) <= 26265.381167;
+          $[(feat`lotsStd) <= 0.276846;
+            $[(feat`martingaleRaw) <= 0.363636;
+              $[(feat`pnlStd) <= 2051.409230;
+                0.015670f;
+                0.971513f];
+              $[(feat`burstRaw) <= 0.026738;
+                0.397442f;
+                0.018815f]];
+            0.224519f];
+          0.238149f];
+        0.176763f];
+      0.276122f];
+    0.320293f]
+ };
+
+//@func  | .brk.vfdt.score
+//@param | feat | table | signalId + the raw feature columns .brk.ml.priv.windowFeatures produces
+//@desc
+// Applies .brk.vfdt.priv.classify1 row by row (a tree has no closed-form
+// vectorization the way the LR's weighted sum does - each row walks its
+// own path). Returns signalId + vfdtProb (0..1).
+//@desc
+.brk.vfdt.score:{[feat]
+  ([] signalId:feat`signalId; vfdtProb:.brk.vfdt.priv.classify1 each feat)};
+
+//@func  | .brk.vfdt.predict
+//@param | trades | table
+//@desc
+// Live score for every currently active provider in `trades`, same
+// window-feature pipeline and alertMinTrades gate as .brk.ml.predict.
+//@desc
+.brk.vfdt.predict:{[trades]
+  e:.brk.executed trades;
+  feat:.brk.ml.priv.windowFeatures e;
+  feat:select from feat where nTrades>=.brk.cfg`alertMinTrades;
+  .brk.vfdt.score feat};
+
+//@func | .brk.vfdt.priv.WARN_CUT
+//@desc
+// vfdtProb threshold marking the training-time top-decile band (see
+// train_vfdt_classifier.py's prequential run) - same "already in the
+// model's riskiest 10%" idea as .brk.ml.priv.WARN_CUT, own cut since the
+// two models score on different scales.
+//@desc
+.brk.vfdt.priv.WARN_CUT:0.286377;
+
+//@func  | .brk.vfdt.watchlist
+//@param | trades | table
+//@param | equity | table
+//@desc
+// Same shape as .brk.ml.watchlist: vfdtProb next to the current
+// deterministic .brk.tox.score/bucket, `aheadOfRule` and `earlyWarning`.
+//@desc
+.brk.vfdt.watchlist:{[trades;equity]
+  ml:.brk.vfdt.predict trades;
+  tox:select signalId,toxScore,bucket from .brk.tox.score[trades;equity];
+  r:ml lj `signalId xkey tox;
+  r:update toxScore:0^toxScore, bucket:`UNKNOWN^bucket from r;
+  r:update aheadOfRule:vfdtProb-toxScore,
+      earlyWarning:(vfdtProb>=.brk.vfdt.priv.WARN_CUT) and bucket in `LOW`UNKNOWN
+    from r;
+  `earlyWarning`vfdtProb xdesc 0!r};
+
+//@func | .brk.vfdt.priv.TREE_STATS
+//@desc
+// Structure of the fitted tree (see brokerTech.q header above) - depth,
+// node/branch/leaf counts, and how many times each feature was chosen as
+// a split (a tree's own natural feature-importance measure, unlike the
+// LR's coefficients).
+//@desc
+.brk.vfdt.priv.TREE_STATS:`depth`nNodes`nBranches`nLeaves`splitUsage!
+  (7;17;8;9;([] feature:`lotsStd`sub5MinPct`avgHoldMin`martingaleRaw`pnlStd`burstRaw; nSplits:2 2 1 1 1 1));
+
+//@func  | .brk.vfdt.treeStats
+//@desc  | The fitted tree's structure summary above, for the UI's tree panel.
+//@desc
+.brk.vfdt.treeStats:{[] .brk.vfdt.priv.TREE_STATS};
+
+//@func  | .brk.vfdt.importance
+//@desc
+// Split-usage ranking, in the same feature/coef-ish shape .brk.ml.importance
+// uses so the UI can reuse one bar-panel layout for both.
+//@desc
+.brk.vfdt.importance:{[]
+  `nSplits xdesc .brk.vfdt.priv.TREE_STATS`splitUsage};
+
+//@func | .brk.vfdt.priv.CURVE
+//@desc
+// The prequential (predict-then-learn) accuracy/AUC curve from training,
+// sampled every 25 accounts in chronological order - the real signature
+// plot of an incremental classifier: does it actually get better as it
+// sees more of the stream. auc is 0n before both classes have appeared
+// yet. See openq-notebook/train_vfdt_classifier.py.
+//@desc
+.brk.vfdt.priv.CURVE:([] n:25 50 75 100 125 150 175 200 225 250 275 300 325 350 375 400 425 450 475 500 525 550 575 600 625 650 675 700 725 750 775 800 825 850 875 900 925 950 975 1000 1025 1050 1075 1100 1125 1150 1175 1200 1203;
+  acc:0.96 0.94 0.9067 0.89 0.88 0.8933 0.8857 0.875 0.8711 0.872 0.8655 0.8633 0.8646 0.8629 0.8693 0.875 0.88 0.8844 0.8884 0.894 0.8971 0.8945 0.8957 0.89 0.888 0.8862 0.8859 0.8886 0.8897 0.888 0.8826 0.8812 0.8739 0.8729 0.872 0.8722 0.8735 0.8747 0.8738 0.874 0.8702 0.8714 0.8707 0.8727 0.8711 0.8722 0.8749 0.8767 0.877;
+  auc:0.25 0.3156 0.5263 0.5444 0.5327 0.4841 0.4948 0.4914 0.4869 0.4807 0.4795 0.5072 0.529 0.5148 0.4889 0.485 0.4854 0.4843 0.4853 0.4927 0.4965 0.4845 0.4943 0.4878 0.49 0.4906 0.4927 0.4909 0.4856 0.4802 0.4784 0.469 0.4715 0.4983 0.5112 0.5225 0.5221 0.5222 0.5306 0.547 0.5525 0.567 0.5793 0.5883 0.5911 0.5918 0.5965 0.6005 0.6014);
+
+//@func  | .brk.vfdt.curve
+//@desc  | The prequential learning-curve table above, for the UI's chart.
+//@desc
+.brk.vfdt.curve:{[] .brk.vfdt.priv.CURVE};
+
+//@func | .brk.vfdt.priv.VALIDATION
+//@desc
+// Headline stats from the prequential training run - see brokerTech.q's
+// header above and train_vfdt_classifier.py. Populated after training;
+// not recomputed live (same convention as .brk.ml.priv.VALIDATION).
+//@desc
+.brk.vfdt.priv.VALIDATION:`nAccounts`baseRate`prequentialAccuracy`prequentialAuc`precisionAtDecile`lift`warnCut!
+  (1203;0.096426;0.876974;0.601446;0.183333;1.901293;0.286377);
+
+//@func  | .brk.vfdt.validation
+//@desc  | The training-time validation summary above, for the UI's stat tiles.
+//@desc
+.brk.vfdt.validation:{[] .brk.vfdt.priv.VALIDATION};
+
+.brk.info.vfdt.loaded:1b;
+
+//====================================================================
+// .brk.profit.* - Predicted Profitability Score: same cold-start
+// framework as .brk.ml (Predicted Risk Score) - batch logistic
+// regression on .brk.ml.priv.windowFeatures, walk-forward out-of-time
+// validated - but predicting the opposite side of the desk's interest:
+// not "will this account become a risk problem", but "will this
+// account be profitable to keep on the B-book". The two scores are
+// deliberately independent (a toxic account isn't necessarily a big
+// bBookPnl generator, and a profitable-to-B-book account isn't
+// necessarily toxic), so reading them together is the point - see
+// .brk.book.recommend, whose own A/B routing decision already turns on
+// exactly this same clientNetProfit/bBookPnl distinction, just using
+// CURRENT-window history instead of a cold-start prediction of it.
+//====================================================================
+.brk.info.profit.loaded:0b;
+
+//@func  | .brk.profit.trainingDataset
+//@param | sDate      | date  | pull window start
+//@param | eDate      | date  | pull window end
+//@param | cohortEnd  | timestamp | only providers whose TRUE first trade is before this
+//@param | earlyDays  | long  | length of the cold-start feature window
+//@param | labelDays  | long  | length of the outcome window right after it
+//@param | minEarly   | long  | min trades in the early window to trust the features
+//@param | minLabel   | long  | min trades in the label window to trust the outcome
+//@desc
+// One row per eligible signal: the SAME cold-start features
+// .brk.ml.trainingDataset uses (.brk.ml.priv.windowFeatures on the first
+// `earlyDays), and the ground-truth outcome - this time the desk's own
+// bBookPnl/commissionRev/swapRev accounting (see .brk.rev.summary) summed
+// over the following `labelDays, not a toxicity bucket. label=1 means the
+// client was a net LOSER over that future window (futureBBookPnl>0 -
+// .brk.rev.*'s sign convention: bBookPnl is the desk's market P&L, the
+// negative of the client's), i.e. this account would have been profitable
+// to keep on the B-book. Deliberately excludes commission/swap from the
+// label itself even though they're tracked - those are near-guaranteed
+// desk revenue regardless of client outcome, so the genuinely uncertain
+// (and genuinely interesting to predict) part is who ends up a net loser.
+//@desc
+.brk.profit.trainingDataset:{[sDate;eDate;cohortEnd;earlyDays;labelDays;minEarly;minLabel]
+  ft:select from .brk.src.firstTradeDates[sDate;eDate] where firstTrade<cohortEnd;
+  ids:exec signalId from ft;
+  ftk:`signalId xkey ft;
+  trades:select from .brk.src.trade[sDate;eDate] where signalId in ids;
+  t:.brk.executed trades;
+  t:t lj ftk;
+  t:update earlyEnd:firstTrade+earlyDays*1D, labelEnd:firstTrade+(earlyDays+labelDays)*1D from t;
+  early:select from t where openTime within (firstTrade;earlyEnd-1);
+  late:select from t where openTime within (earlyEnd;labelEnd-1);
+  ef:.brk.ml.priv.windowFeatures early;
+  ef:select from ef where nTrades>=minEarly;
+  lateProfit:select labelNTrades:count i, futureClientNetProfit:sum profit,
+      futureBBookPnl:neg sum profit, futureCommissionRev:neg sum commission,
+      futureSwapRev:neg sum swap
+    by signalId from late;
+  lateProfit:0!update futureTotalRev:futureBBookPnl+futureCommissionRev+futureSwapRev from lateProfit;
+  lateProfit:select from lateProfit where labelNTrades>=minLabel;
+  d:ef lj `signalId xkey lateProfit;
+  d:d lj ftk;
+  d:select from d where not null futureTotalRev;
+  update label:`long$futureBBookPnl>0 from d};
+
+//@func | .brk.profit.priv.MODEL
+//@desc
+// Trained 2026-09-17 on 1203 accounts (retail_hdb, full history, first-
+// trade cohorts before 2025-06-01, earlyDays=30, labelDays=150) - logistic
+// regression, class_weight=balanced, standardized features, same shape as
+// .brk.ml.priv.MODEL. Walk-forward out-of-time validated: mean AUC 0.641
+// (std 0.018 across 10 folds - noticeably more stable than .brk.ml's own
+// 0.035 std, likely because this label's ~27% average fold base rate gives
+// every fold far more positive examples than toxicity's ~7% does). See
+// brokertech_dashboard.md and openq-notebook/train_profit_classifier.py.
+//@desc
+.brk.profit.priv.MODEL:`intercept`coef`mean`std!(-0.011508;`nTrades`winRatePct`avgPnl`pnlStd`avgLots`lotsStd`avgHoldMin`medHoldMin`sub5MinPct`buyShare`oneSidedRaw`nSymbols`tradesPerDay`martingaleRaw`burstRaw`cumPnlSlope!(0.053239;-0.641320;0.378195;0.243884;0.580687;-0.519614;0.192570;0.243504;0.160439;-0.181578;0.140686;0.167456;0.090592;-0.015927;-0.201504;-0.449146);`nTrades`winRatePct`avgPnl`pnlStd`avgLots`lotsStd`avgHoldMin`medHoldMin`sub5MinPct`buyShare`oneSidedRaw`nSymbols`tradesPerDay`martingaleRaw`burstRaw`cumPnlSlope!(160.297589;64.132548;-8.294141;278.073741;146.492706;118.915714;9263.310544;7228.126351;11.348010;0.514698;0.273656;5.935162;60.535252;0.172057;0.129330;-0.248919);`nTrades`winRatePct`avgPnl`pnlStd`avgLots`lotsStd`avgHoldMin`medHoldMin`sub5MinPct`buyShare`oneSidedRaw`nSymbols`tradesPerDay`martingaleRaw`burstRaw`cumPnlSlope!(355.074698;19.693956;272.972931;1554.923361;1415.541282;1152.397657;59012.500697;64105.905400;17.337125;0.192337;0.271940;5.991886;995.799121;0.309432;0.170063;322.493366));
+
+//@func | .brk.profit.priv.WARN_CUT
+//@desc
+// profitProb threshold marking the model's own top-decile band in the
+// training data - used by .brk.profit.watchlist to flag "the model already
+// thinks this account's riskiest 10% for turning into a net loser" -
+// "warn" here means an opportunity flag (worth keeping on the B-book), the
+// mirror image of what a warning means on Predicted Risk Score.
+//@desc
+.brk.profit.priv.WARN_CUT:0.740428;
+
+//@func  | .brk.profit.score
+//@param | feat | table | signalId + the raw feature columns .brk.ml.priv.windowFeatures produces
+//@desc
+// Applies .brk.profit.priv.MODEL natively: z-score each feature, weighted
+// sum, sigmoid. Returns signalId + profitProb (0..1) - the modeled
+// probability this account becomes a net-losing client (profitable to
+// the B-book) over the next 150 days.
+//@desc
+.brk.profit.score:{[feat]
+  m:.brk.profit.priv.MODEL;
+  fs:key m`coef;
+  z:m[`intercept]+sum {[m;feat;f] m[`coef;f]*(feat[f]-m[`mean;f])%m[`std;f]}[m;feat] each fs;
+  ([] signalId:feat`signalId; profitProb:1%1+exp neg z)};
+
+//@func  | .brk.profit.predict
+//@param | trades | table
+//@desc
+// Live cold-start score for every CURRENTLY active provider in `trades`,
+// same window-feature pipeline and alertMinTrades gate as .brk.ml.predict.
+//@desc
+.brk.profit.predict:{[trades]
+  e:.brk.executed trades;
+  feat:.brk.ml.priv.windowFeatures e;
+  feat:select from feat where nTrades>=.brk.cfg`alertMinTrades;
+  .brk.profit.score feat};
+
+//@func  | .brk.profit.importance
+//@desc  | Same shape as .brk.ml.importance - .brk.profit.priv.MODEL's coefficients ranked by magnitude.
+//@desc
+.brk.profit.importance:{[]
+  m:.brk.profit.priv.MODEL;
+  fs:key m`coef;
+  t:([] feature:fs; coef:m[`coef] fs);
+  `absCoef xdesc update absCoef:abs coef from t};
+
+//@func  | .brk.profit.watchlist
+//@param | trades | table
+//@param | equity | table
+//@desc
+// Per provider: predicted profitProb next to the CURRENT desk economics
+// (.brk.rev.bySignal's totalRev for this window) so a desk can see, for
+// every currently active account, "does the model expect this one to keep
+// being (or start being) worth the book" alongside what it's actually
+// earned so far. `aheadOfCurrent` compares profitProb against whether the
+// account is ALREADY net-revenue-positive today; `opportunity` flags the
+// model's own top decile among accounts that aren't yet.
+//@desc
+.brk.profit.watchlist:{[trades;equity]
+  ml:.brk.profit.predict trades;
+  rev:select signalId,totalRev,clientNetProfit from .brk.rev.bySignal trades;
+  r:ml lj `signalId xkey rev;
+  r:update totalRev:0^totalRev, clientNetProfit:0^clientNetProfit from r;
+  r:update aheadOfCurrent:profitProb-(`float$totalRev>0),
+      opportunity:(profitProb>=.brk.profit.priv.WARN_CUT) and not totalRev>0
+    from r;
+  `opportunity`profitProb xdesc 0!r};
+
+//@func | .brk.profit.priv.VALIDATION
+//@desc
+// Headline stats from the offline walk-forward validation - see
+// brokerTech.q's header above and openq-notebook/train_profit_classifier.py.
+// Same 10-fold rolling out-of-time protocol as .brk.ml.priv.VALIDATION.
+//@desc
+.brk.profit.priv.VALIDATION:`nFolds`meanAuc`stdAuc`meanPrecisionAtDecile`stdPrecisionAtDecile`meanBaseRate`lift`nAccounts`gbtAuc`logitAucSameFold`earlyDays`labelDays!
+  (10;0.641131;0.018436;0.403863;0.113983;0.265883;1.518952;1203;0.669382;0.616750;30;150);
+
+//@func  | .brk.profit.validation
+//@desc  | The training-time validation summary above, for the UI's stat tiles.
+//@desc
+.brk.profit.validation:{[] .brk.profit.priv.VALIDATION};
+
+.brk.info.profit.loaded:1b;
+
+//====================================================================
+// .brk.hourly.* - Predicted Trading Hours: a desk-wide hourly activity
+// forecast, not a per-account classifier like .brk.ml/.brk.profit/.brk.vfdt.
+// A seasonal-naive time-series model: predicted trade count/volume for a
+// given hour = the median of that same (day-of-week, hour-of-day) bucket
+// over the trailing N same-weekday occurrences. Entirely native q - the
+// "model" IS the aggregation query, no offline python training step. Used
+// to (a) show the desk's real weekly activity rhythm (the heatmap) and
+// (b) flag hours where TODAY's actual activity deviates meaningfully from
+// what history says to expect - a liquidity/staffing planning tool and a
+// simple anomaly detector in one.
+//====================================================================
+.brk.info.hourly.loaded:0b;
+
+//@func  | .brk.hourly.priv.dow
+//@param | d | date
+//@desc  | kdb+ epoch day-of-week index: 0=Saturday .. 6=Friday (2000.01.01, day 0, was a Saturday)
+//@desc
+.brk.hourly.priv.dow:{[d] `long$d mod 7};
+
+//@func  | .brk.hourly.priv.hourly
+//@param | sDate | date
+//@param | eDate | date
+//@desc
+// Per (date,dow,hour) executed-trade counts/volume over the window - the
+// raw granular series every forecast/heatmap function here aggregates.
+//@desc
+.brk.hourly.priv.hourly:{[sDate;eDate]
+  t:.brk.executed .brk.src.trade[sDate;eDate];
+  t:update dow:.brk.hourly.priv.dow `date$openTime, hr:`long$openTime.hh from t;
+  0!select nTrades:count i, totalLots:sum volume by date,dow,hr from t};
+
+//@func  | .brk.hourly.priv.fillHours
+//@param | t | table | keyed or unkeyed, has an `hr` column - one row per hour PRESENT in the data
+//@desc
+// Left-joins onto the full 0..23 hour domain so a silent all-zero hour
+// still shows as 0, not missing. `pad` is a throwaway value column - a
+// keyed table needs at least one (an all-key, zero-value-column table
+// isn't constructible via `n!t`/`xkey` in kdb+ - both signal a length
+// error), so this adds one just to make `full` valid, then drops it.
+//@desc
+.brk.hourly.priv.fillHours:{[t]
+  full:([hr:til 24] pad:24#0);
+  delete pad from 0^0!full lj `hr xkey 0!t};
+
+//@func  | .brk.hourly.priv.forecastDow
+//@param | hourly        | table | .brk.hourly.priv.hourly's output
+//@param | targetDate    | date  | the day being forecast
+//@param | lookbackWeeks | long  | how many trailing same-weekday occurrences to use
+//@desc
+// Seasonal-naive forecast: median nTrades/totalLots per hour, over the
+// last `lookbackWeeks` occurrences of targetDate's own day-of-week, using
+// only history strictly before targetDate (never peeks at the day itself
+// or anything after it).
+//@desc
+.brk.hourly.priv.forecastDow:{[hourly;targetDate;lookbackWeeks]
+  td:.brk.hourly.priv.dow targetDate;
+  hist:select from hourly where date<targetDate, date>=targetDate-7*lookbackWeeks, dow=td;
+  r:0!select predNTrades:med nTrades, predLots:med totalLots,
+      sdNTrades:1|dev nTrades, nObs:count i
+    by hr from hist;
+  .brk.hourly.priv.fillHours r};
+
+//@func  | .brk.hourly.priv.forecastFlat
+//@param | hourly       | table
+//@param | targetDate   | date
+//@param | lookbackDays | long
+//@desc
+// A simpler baseline with no day-of-week awareness - plain median per
+// hour over the trailing `lookbackDays` calendar days. Only used in
+// .brk.hourly.backtest to show the seasonal model's real lift; never
+// shipped as the live forecast.
+//@desc
+.brk.hourly.priv.forecastFlat:{[hourly;targetDate;lookbackDays]
+  hist:select from hourly where date<targetDate, date>=targetDate-lookbackDays;
+  r:0!select flatPred:med nTrades by hr from hist;
+  .brk.hourly.priv.fillHours r};
+
+//@func  | .brk.hourly.forecastForDate
+//@param | asOfDate      | date | the day to compare predicted-vs-actual for
+//@param | lookbackDays  | long | how much trade history to pull (must cover 7*lookbackWeeks)
+//@param | lookbackWeeks | long | trailing same-weekday occurrences the forecast uses
+//@desc
+// Predicted-vs-actual, by hour, for any chosen day - the forecast still
+// only ever uses history strictly BEFORE asOfDate (.brk.hourly.priv.
+// forecastDow's own guarantee), so picking an old date here is a genuine
+// out-of-sample look at "how good would this forecast have been", not
+// just a display of stored history. `isPast` marks which hours of
+// asOfDate have fully elapsed: every hour if asOfDate is strictly before
+// the real calendar day (the normal case when looking at history), or
+// only the hours before the real current time if asOfDate happens to BE
+// the real calendar day (so a still-in-progress hour doesn't look
+// artificially anomalous against its full-hour forecast). `zScore` is how
+// many of that hour's own historical standard deviations actual is away
+// from predicted.
+//@desc
+//@func  | .brk.hourly.priv.forecastForDateH
+//@param | hourly        | table | .brk.hourly.priv.hourly's output, must cover [asOfDate-lookbackDays;asOfDate]
+//@param | asOfDate      | date
+//@param | lookbackWeeks | long
+//@desc
+// Same computation as .brk.hourly.forecastForDate but takes an
+// already-fetched hourly table instead of pulling its own - lets
+// .brk.hourly.dashboard fetch the trade data ONCE and reuse it across all
+// four panels instead of each one re-scanning overlapping date ranges
+// (see brokertech_dashboard.md - this was the fix for the dashboard timing
+// out on cache misses, especially historical dates).
+//@desc
+.brk.hourly.priv.forecastForDateH:{[hourly;asOfDate;lookbackWeeks]
+  now:.z.p;
+  realToday:`date$now;
+  fc:`hr xkey .brk.hourly.priv.forecastDow[hourly;asOfDate;lookbackWeeks];
+  act:`hr xkey select hr,actualNTrades:nTrades,actualLots:totalLots
+    from .brk.hourly.priv.fillHours select from hourly where date=asOfDate;
+  r:0^0!fc lj act;
+  r:update zScore:(actualNTrades-predNTrades)%sdNTrades from r;
+  currentHour:$[asOfDate<realToday; 24; `long$(`time$now) div 3600000];
+  `hr xasc update asOfDate:asOfDate, currentHour:currentHour, isPast:hr<currentHour from r};
+
+.brk.hourly.forecastForDate:{[asOfDate;lookbackDays;lookbackWeeks]
+  .brk.hourly.priv.forecastForDateH[.brk.hourly.priv.hourly[asOfDate-lookbackDays;asOfDate];asOfDate;lookbackWeeks]};
+
+//@func  | .brk.hourly.forecastToday
+//@param | lookbackDays  | long
+//@param | lookbackWeeks | long
+//@desc
+// .brk.hourly.forecastForDate for the latest day retail_hdb actually has
+// trade rows for (last .Q.PV, same convention every other .brk.src.*
+// consumer uses) - NOT necessarily the literal calendar date, since this
+// book's ingest can lag a day or more behind real time.
+//@desc
+.brk.hourly.forecastToday:{[lookbackDays;lookbackWeeks]
+  .brk.hourly.forecastForDate[last .Q.PV;lookbackDays;lookbackWeeks]};
+
+//@func  | .brk.hourly.heatmap
+//@param | sDate | date
+//@param | eDate | date
+//@desc
+// Historical average trade count/volume by (day-of-week, hour) over the
+// window - the analytics heatmap, independent of any forecast.
+//@desc
+.brk.hourly.priv.heatmapH:{[hourly]
+  0!select avgNTrades:avg nTrades, avgLots:avg totalLots, nDays:count i by dow,hr from hourly};
+
+.brk.hourly.heatmap:{[sDate;eDate]
+  .brk.hourly.priv.heatmapH .brk.hourly.priv.hourly[sDate;eDate]};
+
+//@func  | .brk.hourly.anomalies
+//@param | lookbackDays  | long
+//@param | lookbackWeeks | long
+//@param | zCut          | float | |zScore| at/above this is flagged
+//@desc
+// Today's already-elapsed hours whose actual count deviates from the
+// seasonal forecast by at least zCut standard deviations (and has at
+// least 3 historical observations behind it, so a fresh/thin bucket
+// can't trigger a spurious flag).
+//@desc
+.brk.hourly.priv.anomaliesH:{[hourly;asOfDate;lookbackWeeks;zCut]
+  r:.brk.hourly.priv.forecastForDateH[hourly;asOfDate;lookbackWeeks];
+  `hr xasc select from r where isPast, nObs>=3, (abs zScore)>=zCut};
+
+.brk.hourly.anomalies:{[lookbackDays;lookbackWeeks;zCut]
+  asOfDate:last .Q.PV;
+  .brk.hourly.priv.anomaliesH[.brk.hourly.priv.hourly[asOfDate-lookbackDays;asOfDate];asOfDate;lookbackWeeks;zCut]};
+
+//@func  | .brk.hourly.priv.backtestDay
+//@param | hourly        | table
+//@param | lookbackWeeks | long
+//@param | d             | date
+//@desc  | One backtest day's actual-vs-both-forecasts comparison, all 24 hours.
+//@desc
+.brk.hourly.priv.backtestDay:{[hourly;lookbackWeeks;d]
+  fc:`hr xkey .brk.hourly.priv.forecastDow[hourly;d;lookbackWeeks];
+  flat:`hr xkey select hr,flatPred from .brk.hourly.priv.forecastFlat[hourly;d;7*lookbackWeeks];
+  act:`hr xkey select hr,actualNTrades:nTrades from .brk.hourly.priv.fillHours select from hourly where date=d;
+  r:0^0!(fc lj flat) lj act;
+  ([] date:24#d; hr:r`hr; predNTrades:r`predNTrades; flatPred:r`flatPred; actualNTrades:r`actualNTrades)};
+
+//@func  | .brk.hourly.backtest
+//@param | lookbackDays  | long | total trade history to pull
+//@param | lookbackWeeks | long | trailing same-weekday occurrences per forecast
+//@param | testDays      | long | how many of the most recent COMPLETE (i.e. not today) days to backtest
+//@desc
+// Walk-forward backtest: for each of the last `testDays` complete days,
+// forecast it (both the seasonal day-of-week model and the flat
+// no-seasonality baseline) using only data strictly before it, then
+// compare to what actually happened. Real out-of-sample validation for
+// this page, same spirit as the other AI dashboards' walk-forward folds -
+// see brokertech_dashboard.md.
+//@desc
+.brk.hourly.priv.backtestH:{[hourly;lookbackWeeks;testDays]
+  today:`date$.z.p;
+  testDates:today-1+neg til testDays;
+  detail:raze .brk.hourly.priv.backtestDay[hourly;lookbackWeeks] each testDates;
+  // symmetric MAPE, not plain MAPE: hourly trade counts have plenty of
+  // genuine zeros (overnight), and plain MAPE's %actual denominator
+  // explodes toward infinity on every one of them - a single quiet hour
+  // can dominate the whole average. sMAPE's denominator uses the average
+  // of |actual| and |pred| instead, so it stays bounded (0-200%) even
+  // when actual is 0.
+  perDay:0!select
+      mae:avg abs actualNTrades-predNTrades,
+      smape:100*avg (abs actualNTrades-predNTrades)%1|((abs actualNTrades)+abs predNTrades)%2,
+      flatMae:avg abs actualNTrades-flatPred
+    by date from detail;
+  `nDays`meanMae`meanSmape`meanFlatMae`liftVsFlat!(
+    count perDay; avg perDay`mae; avg perDay`smape; avg perDay`flatMae;
+    (avg perDay`flatMae)%avg perDay`mae)};
+
+.brk.hourly.backtest:{[lookbackDays;lookbackWeeks;testDays]
+  today:`date$.z.p;
+  .brk.hourly.priv.backtestH[.brk.hourly.priv.hourly[today-lookbackDays;today-1];lookbackWeeks;testDays]};
+
+//@func  | .brk.hourly.dashboard
+//@param | asOfDate      | date | day to compare predicted-vs-actual for; null date (0Nd) = latest available
+//@param | lookbackDays  | long
+//@param | lookbackWeeks | long
+//@param | testDays      | long
+//@param | zCut          | float
+//@desc
+// Single entry point for the whole Predicted Time of Trading dashboard.
+// forecastForDate/heatmap/anomalies/backtest each independently re-scan
+// .brk.executed via .brk.hourly.priv.hourly over largely overlapping date
+// ranges - profiled at ~11-14s EACH, summing to ~45-50s when called
+// sequentially (as the gateway originally did), which crossed the
+// gateway's 45s IPC timeout on any cache miss (every historical-date pick
+// is a guaranteed miss; "today" only looked fine because repeated polling
+// kept it warm in the gateway's cache). Fetching the trade data ONCE for
+// the union of every panel's date range and deriving all four panels from
+// that single in-memory table cuts this to one scan (~15s) - see
+// brokertech_dashboard.md for the full incident writeup.
+//@desc
+.brk.hourly.dashboard:{[asOfDate;lookbackDays;lookbackWeeks;testDays;zCut]
+  eDate:last .Q.PV;
+  hSDate:eDate-90;
+  realAsOf:$[null asOfDate; eDate; asOfDate];
+  realToday:`date$.z.p;
+  wStart:min(realAsOf-lookbackDays; eDate-lookbackDays; realToday-lookbackDays; hSDate);
+  wEnd:max(realAsOf; eDate; realToday-1);
+  hourly:.brk.hourly.priv.hourly[wStart;wEnd];
+  today:.brk.hourly.priv.forecastForDateH[hourly;realAsOf;lookbackWeeks];
+  heatmapT:.brk.hourly.priv.heatmapH select from hourly where date within (hSDate;eDate);
+  anomaliesT:.brk.hourly.priv.anomaliesH[hourly;eDate;lookbackWeeks;zCut];
+  backtestT:.brk.hourly.priv.backtestH[select from hourly where date within (realToday-lookbackDays;realToday-1);lookbackWeeks;testDays];
+  `meta`today`heatmap`anomalies`backtest!(
+    `heatmapStart`heatmapEnd`lookbackDays`lookbackWeeks`testDays`zCut`latestDate!(
+      hSDate; eDate; lookbackDays; lookbackWeeks; testDays; zCut; eDate);
+    today; heatmapT; anomaliesT; backtestT)};
+
+.brk.info.hourly.loaded:1b;
+
+//====================================================================
+// .brk.churn.* - Predicted Client Attrition: probability a currently
+// active provider goes completely quiet (zero trades) for the next
+// `churnGapDays`, given only their trailing `obsDays` of behaviour as of
+// some cutoff. Same methodology as .brk.ml.* (Predicted Risk Score) -
+// offline logistic regression on standardized features, walk-forward
+// out-of-time validated - reimplemented here as a plain weighted sum +
+// sigmoid for live scoring. The walk-forward split here is by CUTOFF
+// DATE rather than account cohort-start date: .brk.churn.trainingDataset
+// samples many cutoffs per account (this model will repeatedly re-score
+// the same live accounts over time in production, so training rows work
+// the same way), so temporal folds have to walk forward through cutoff
+// dates, not first-trade dates, to stay a clean out-of-time split. See
+// .brk.churn.trainingDataset and brokertech_dashboard.md.
+//====================================================================
+
+//@func  | .brk.churn.priv.cutoffFeatures
+//@param | trades       | table | executed trades for the accounts of interest, any span
+//@param | cutoff       | date  | the "as of" observation point
+//@param | obsDays      | long  | trailing feature-window length ending at cutoff
+//@param | churnGapDays | long  | how many days of silence after cutoff counts as churned
+//@param | minObs       | long  | min trades in the observation window to trust the features
+//@desc
+// One row per signalId with >= minObs trades in [cutoff-obsDays;cutoff) -
+// .brk.ml.priv.windowFeatures on that trailing slice (the exact same
+// engagement/behaviour features Predicted Risk Score uses) plus
+// `daysSinceLastAtCutoff` (the most literal churn signal there is - how
+// long since this account's last trade, as of the cutoff itself), and
+// `churned`:1 if the account has NO trade at all in the following
+// churnGapDays, else 0. Caller must only pass cutoffs where
+// cutoff+churnGapDays is already fully in the past (see
+// .brk.churn.trainingDataset's own guard) - otherwise an account that's
+// simply still active right now, just past the end of pulled history,
+// gets mislabeled as churned.
+//@desc
+.brk.churn.priv.cutoffFeatures:{[trades;cutoff;obsDays;churnGapDays;minObs]
+  cutoffTs:`timestamp$cutoff;
+  obsStart:cutoffTs-obsDays*1D;
+  labelEnd:cutoffTs+churnGapDays*1D;
+  obs:select from trades where openTime within (obsStart;cutoffTs-1);
+  feat:.brk.ml.priv.windowFeatures obs;
+  feat:select from feat where nTrades>=minObs;
+  // max openTime|closeTime, not bare openTime: a position opened long
+  // before this window but only CLOSED (settled) recently is real
+  // activity too - a signal that only opens trades and never closes them
+  // for months isn't "recent" just because closeTime lags, but the
+  // reverse case (long-held position finally closed) genuinely is. Found
+  // by inspecting a live watchlist entry with a 407-day daysSinceLast on
+  // an account whose 41 trades all opened 2025-07-25..31 but closed
+  // together on 2026-07-24 - see brokertech_dashboard.md. Capped at
+  // cutoffTs-1: a position still open AT the cutoff can have a closeTime
+  // that only happens later (that's real, historical hindsight, not yet
+  // knowable as of cutoff) - using the raw closeTime there would leak
+  // future information into a feature that's supposed to be strictly
+  // as-of-cutoff, and did produce a NEGATIVE daysSinceLastAtCutoff in
+  // testing before this cap was added.
+  lastAtCutoff:0!select lastAtCutoff:(cutoffTs-1)&max openTime|closeTime by signalId from obs;
+  feat:feat lj `signalId xkey lastAtCutoff;
+  feat:update daysSinceLastAtCutoff:(`long$(cutoffTs-lastAtCutoff))%864e11 from feat;
+  ids:exec signalId from feat;
+  fut:select from trades where signalId in ids, openTime within (cutoffTs;labelEnd-1);
+  activeIds:distinct exec signalId from fut;
+  update cutoffDate:cutoff, churned:`long$not signalId in activeIds from feat};
+
+//@func  | .brk.churn.trainingDataset
+//@param | sDate        | date | pull window start
+//@param | eDate        | date | pull window end
+//@param | cutoffDates  | date list | candidate "as of" observation points
+//@param | obsDays      | long
+//@param | churnGapDays | long
+//@param | minObs       | long
+//@desc
+// Razes .brk.churn.priv.cutoffFeatures over every cutoff in cutoffDates
+// that leaves a fully-observed label window (cutoff+churnGapDays<=eDate),
+// silently dropping any cutoff too close to eDate to trust - this is the
+// guard .brk.churn.priv.cutoffFeatures itself relies on the caller for.
+// This is the offline table pulled into python to fit/validate the model
+// - not called by the live dashboard.
+//@desc
+.brk.churn.trainingDataset:{[sDate;eDate;cutoffDates;obsDays;churnGapDays;minObs]
+  validCutoffs:cutoffDates where (cutoffDates+churnGapDays)<=eDate;
+  trades:.brk.executed .brk.src.trade[sDate;eDate];
+  raze .brk.churn.priv.cutoffFeatures[trades;;obsDays;churnGapDays;minObs] each validCutoffs};
+
+//@func | .brk.churn.priv.MODEL
+//@desc
+// Trained logistic-regression weights on z-scored features - `mean`/`std`
+// standardize a raw feature, `coef` (fit on the standardized value) then
+// doubles directly as a feature-importance ranking. See
+// .brk.churn.importance and brokertech_dashboard.md for the real
+// training run this came from (train_churn_classifier.py in
+// openq-notebook/).
+//@desc
+// Trained 2026-09-17 on 39,910 (signalId,cutoff) rows / 3,138 accounts
+// (retail_hdb, 2021-01-01..2026-09-15, obsDays=60, churnGapDays=60) -
+// logistic regression, class_weight=balanced, standardized features.
+// daysSinceLastAtCutoff dominates (expected for churn - this is the same
+// recency signal every RFM-style churn model leans on), but the
+// behavioural features carry real independent weight too (avgPnl,
+// avgHoldMin, cumPnlSlope, winRatePct). This is the SECOND training run:
+// the first computed daysSinceLastAtCutoff from bare openTime, which
+// understated recency for accounts holding positions open a long time
+// before closing them (max openTime|closeTime, capped at cutoffTs-1 to
+// avoid leaking a still-open position's eventual future close time into
+// the feature) - see brokertech_dashboard.md for the full incident.
+.brk.churn.priv.MODEL:`intercept`coef`mean`std!(-1.263101;`nTrades`winRatePct`avgPnl`pnlStd`avgLots`lotsStd`avgHoldMin`medHoldMin`sub5MinPct`buyShare`oneSidedRaw`nSymbols`tradesPerDay`martingaleRaw`burstRaw`cumPnlSlope`daysSinceLastAtCutoff!(0.024282;-0.395288;-0.887471;-0.109860;0.078559;-0.132226;0.769327;-0.512876;0.223469;-0.213383;0.174856;0.167528;0.056925;0.110178;0.027182;0.659407;1.747706);`nTrades`winRatePct`avgPnl`pnlStd`avgLots`lotsStd`avgHoldMin`medHoldMin`sub5MinPct`buyShare`oneSidedRaw`nSymbols`tradesPerDay`martingaleRaw`burstRaw`cumPnlSlope`daysSinceLastAtCutoff!(239.985367;65.023419;-2.612865;563.230949;281.966113;197.110254;5717.594581;3117.778076;10.994139;0.533961;0.275966;5.285718;10.417810;0.174112;0.131036;-9.937225;2.190860);`nTrades`winRatePct`avgPnl`pnlStd`avgLots`lotsStd`avgHoldMin`medHoldMin`sub5MinPct`buyShare`oneSidedRaw`nSymbols`tradesPerDay`martingaleRaw`burstRaw`cumPnlSlope`daysSinceLastAtCutoff!(641.223119;19.454593;1999.238184;7465.942105;8482.637815;4043.561035;32871.038108;33474.511187;18.582419;0.191674;0.274613;5.838478;326.208600;0.306998;0.170582;2480.152377;6.887226));
+
+//@func | .brk.churn.priv.WARN_CUT
+//@desc
+// churnProb threshold marking the model's own top-decile attrition risk
+// in the training data (see brokertech_dashboard.md) - used by
+// .brk.churn.watchlist to flag "the model thinks this account, despite
+// trading right now, is in its riskiest 10% for going quiet."
+//@desc
+.brk.churn.priv.WARN_CUT:0.449038;
+
+//@func  | .brk.churn.score
+//@param | feat | table | signalId + the raw feature columns .brk.churn.priv.cutoffFeatures produces
+//@desc
+// Applies .brk.churn.priv.MODEL natively: z-score each feature, weighted
+// sum, sigmoid. Returns signalId + churnProb (0..1).
+//@desc
+.brk.churn.score:{[feat]
+  m:.brk.churn.priv.MODEL;
+  fs:key m`coef;
+  z:m[`intercept]+sum {[m;feat;f] m[`coef;f]*(feat[f]-m[`mean;f])%m[`std;f]}[m;feat] each fs;
+  ([] signalId:feat`signalId; churnProb:1%1+exp neg z)};
+
+//@func  | .brk.churn.predict
+//@param | trades | table | recent trades (must cover at least the last obsDays for currently active accounts)
+//@param | asOf   | timestamp | the live "now" cutoff (last .Q.PV's end-of-day, in practice)
+//@desc
+// Live churn score for every CURRENTLY active provider in `trades`, using
+// the exact same feature pipeline training used (.brk.ml.priv.
+// windowFeatures plus recency-at-cutoff). Requires .brk.cfg's
+// alertMinTrades in the window - the same "enough data to trust it" bar
+// the rest of the AI dashboards use.
+//@desc
+.brk.churn.predict:{[trades;asOf]
+  e:.brk.executed trades;
+  feat:.brk.ml.priv.windowFeatures e;
+  feat:select from feat where nTrades>=.brk.cfg`alertMinTrades;
+  lastAtCutoff:0!select lastAtCutoff:(asOf-1)&max openTime|closeTime by signalId from e;
+  feat:feat lj `signalId xkey lastAtCutoff;
+  feat:update daysSinceLastAtCutoff:(`long$(asOf-lastAtCutoff))%864e11 from feat;
+  .brk.churn.score feat};
+
+//@func  | .brk.churn.importance
+//@desc
+// Feature-importance panel: .brk.churn.priv.MODEL's coefficients (fit on
+// standardized features, so already directly comparable) ranked by
+// magnitude, with sign (positive = pushes attrition probability up).
+//@desc
+.brk.churn.importance:{[]
+  m:.brk.churn.priv.MODEL;
+  fs:key m`coef;
+  t:([] feature:fs; coef:m[`coef] fs);
+  `absCoef xdesc update absCoef:abs coef from t};
+
+//@func  | .brk.churn.watchlist
+//@param | trades | table
+//@param | asOf   | timestamp
+//@desc
+// Every currently active provider (traded within the live feature
+// window), ranked by predicted attrition probability, alongside
+// `daysSinceLast`/`nTrades` for context and `earlyWarning` (churnProb
+// at/above .brk.churn.priv.WARN_CUT) - the accounts the desk should
+// proactively re-engage before they actually go quiet.
+//@desc
+.brk.churn.watchlist:{[trades;asOf]
+  ch:.brk.churn.predict[trades;asOf];
+  e:.brk.executed trades;
+  lastSeen:0!select lastAtCutoff:(asOf-1)&max openTime|closeTime, nTrades:count i by signalId from e;
+  r:ch lj `signalId xkey lastSeen;
+  r:update daysSinceLast:(`long$(asOf-lastAtCutoff))%864e11,
+      earlyWarning:churnProb>=.brk.churn.priv.WARN_CUT
+    from r;
+  `earlyWarning`churnProb xdesc 0!r};
+
+//@func | .brk.churn.priv.VALIDATION
+//@desc
+// Headline stats from the offline walk-forward validation: 10 rolling
+// out-of-time folds by cutoff date (train = rows whose cutoff is before
+// a chronological boundary, test = rows whose cutoff is after it -
+// boundary walked forward through 10 quantiles of the dataset's own
+// cutoff dates), each scoring precision@decile vs that fold's own base
+// rate. Populated after training; not recomputed live. See
+// brokertech_dashboard.md and openq-notebook/train_churn_classifier.py.
+//@desc
+.brk.churn.priv.VALIDATION:`nFolds`meanAuc`stdAuc`meanPrecisionAtDecile`stdPrecisionAtDecile`meanBaseRate`lift`nRows`gbtAuc`logitAucSameFold`obsDays`churnGapDays!
+  (10;0.925889;0.004561;0.187103;0.032646;0.022930;8.159675;39910;0.960335;0.918583;60;60);
+
+//@func  | .brk.churn.validation
+//@desc  | The training-time validation summary above, for the UI's stat tiles.
+//@desc
+.brk.churn.validation:{[] .brk.churn.priv.VALIDATION};
+
+.brk.info.churn.loaded:1b;
 
 .brk.info.loaded:1b;

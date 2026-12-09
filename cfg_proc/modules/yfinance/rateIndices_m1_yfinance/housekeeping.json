@@ -1,0 +1,28 @@
+{
+  "procType": "housekeeping",
+  "name": "rateIndices_m1_yfinance_housekeeping",
+  "port": 5111,
+  "utilities": [
+    "utils/timer.q",
+    "utils/handlers.q",
+    "utils/conn.q",
+    "utils/ipc.q",
+    "utils/servers.q",
+    "utils/perm.q"
+  ],
+  "libraries": [
+    "housekeeping.q"
+  ],
+  "params": {
+    "hkscript": "../modules/ingest/yfinance/q/eod_housekeeping.q",
+    "hkfreq": "0D00:01:00",
+    "tpaddr": ":localhost:5079",
+    "idbaddr": ":localhost:5110",
+    "hdbroot": "C:/data/db1/rates",
+    "eodTriggerTime": "23:00:00.000",
+    "eodSplitRule": "barTime",
+    "d1Table": "rateIndices_d1_yfinance",
+    "hdbaddr": ":localhost:5083",
+    "d1HdbAddr": ":localhost:5088"
+  }
+}

@@ -146,9 +146,9 @@ upd:{[t;x] .oq.cep.dispatch[t;x]};
  if[null srcInfo`logFile;.util.log.ex[`WARN;`.oq.cep.replayMissedTicks]"No log file known for ",string srcAddr;:(::)];
  logDir:`$"/" sv -1_"/" vs string srcInfo`logFile;
  if[not type key logDir;.util.log.ex[`WARN;`.oq.cep.replayMissedTicks]"Log directory not visible locally: ",string logDir;:(::)];
- logs:key logDir;
- logs:logs where logs<=`$last "/" vs string srcInfo`logFile;
- logs:logs iasc logs;
+ // only the files since the last EOD rotation - see .util.core.tplogsToReplay
+ // (utils/core.q): the old name rule replayed every file on disk (2026-12-01)
+ logs:.util.core.tplogsToReplay[logDir;`$last "/" vs string srcInfo`logFile];
  .util.log.ex[`INFO;`.oq.cep.replayMissedTicks]"Replaying ",(string count logs)," log segment(s)";
  {@[-11!;x;{[f;e].util.log.ex[`ERROR;`.oq.cep.replayMissedTicks]"Error replaying ",(string f)," with: ",e}[x]]} each .Q.dd[logDir] each logs;
  };

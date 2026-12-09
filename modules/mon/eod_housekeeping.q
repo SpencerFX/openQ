@@ -55,6 +55,11 @@ system "l ../schemas/schema_mon.q";
 .oq.hk.idbAddr:`$.util.start.CLP[`idbaddr][`val];
 .oq.hk.hdbRoot:.util.core.toHsym .util.start.CLP[`hdbroot][`val];
 .oq.hk.eodTriggerTime:"T"$.util.start.CLP[`eodTriggerTime][`val];
+// -tpaddr is optional - mon's own tp, told to rotate its on-disk tplog
+// right after a successful promote (core/tp.q's .oq.tp.rotateDaily), the
+// same best-effort way eq_m1_yfinance's eod_housekeeping.q notifies its
+// hdb to reload. Absent => skip.
+.oq.hk.tpAddr:@[{`$.util.start.CLP[`tpaddr][`val]};`;{[e]`}];
 .oq.hk.idbH:0Ni;
 // set fresh by .oq.hk.run right before promote (below) reads it - promote
 // is a real niladic function so it can't see .oq.hk.run's own `target`
@@ -110,6 +115,23 @@ system "l ../schemas/schema_mon.q";
   }[dt] each .oq.schema.tables[]
  };
 
+//@func   | .oq.hk.notifyTpRotate
+//@desc
+//Best-effort: asks -tpaddr to rotate its on-disk tplog right now
+//(core/tp.q's .oq.tp.rotateDaily), giving each day a clean, dated
+//boundary file instead of the tplog growing unbounded (mon's own was
+//found at 24GB, every segment real data, going back to September -
+//the reason this was added). An absent/unreachable address, or an error
+//from the remote call, is a no-op here, never an error.
+//@desc
+.oq.hk.notifyTpRotate:{[]
+ if[.oq.hk.tpAddr=`;:(::)];
+ h:@[.util.ipc.hopen;.oq.hk.tpAddr;{[a;e].util.log.ex[`WARN;`.oq.hk.notifyTpRotate]"Could not reach tp ",(string a)," to notify daily rotation: ",e;0Ni}[.oq.hk.tpAddr]];
+ if[null h;:(::)];
+ @[.util.ipc.sync[h];(`.oq.tp.rotateDaily;::);{[e].util.log.ex[`WARN;`.oq.hk.notifyTpRotate]"Failed to notify tp to rotate: ",e}];
+ @[hclose;h;{}];
+ };
+
 //@func   | .oq.hk.run
 //@desc
 //Timer callback (registered on -hkfreq by .oq.hk.init, core/housekeeping.q).
@@ -158,6 +180,7 @@ system "l ../schemas/schema_mon.q";
    t:.oq.hk.priv.target;
    if[`FAILED~.oq.hk.idbH (`.oq.idb.eod;t);'"idb .oq.idb.eod returned `FAILED"];
    .oq.hk.markerFile[t] set ();
+   .oq.hk.notifyTpRotate[];
    };
  ok:@[{[f] $[`run in key `.mon.job;.mon.job.run[`mon_eod_housekeeping;f];f[]]; 1b};promote;
    {[e].util.log.ex[`ERROR;`.oq.hk.run]"Scheduled EOD failed: ",e;0b}];
